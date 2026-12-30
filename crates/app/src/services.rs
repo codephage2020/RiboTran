@@ -46,6 +46,7 @@ thread_local! {
     static HOTKEY_MANAGER: RefCell<Option<GlobalHotKeyManager>> = const { RefCell::new(None) };
     static WATCHER: RefCell<Option<notify::RecommendedWatcher>> = const { RefCell::new(None) };
     static HOTKEY_SENDER: RefCell<Option<Sender<Command>>> = const { RefCell::new(None) };
+    static HOTKEY_ISSUES: RefCell<HashMap<&'static str, &'static str>> = RefCell::new(HashMap::new());
     static REGISTERED_HOTKEYS: RefCell<Vec<HotKey>> = const { RefCell::new(Vec::new()) };
     /// The two menu entries whose labels carry a shortcut.
     static TRAY_ACTIONS: RefCell<Option<(MenuItem, MenuItem)>> = const { RefCell::new(None) };
@@ -78,6 +79,17 @@ pub(crate) fn previous_application() -> Option<i32> {
 pub fn install(cx: &mut App, state: Entity<AppState>) {
     let (sender, receiver) = unbounded::<Command>();
     install_tray(sender.clone(), &state.read(cx).settings);
+    let mut recognition = state.read(cx).settings.recognize_service.clone();
+    let mut local_only = state.read(cx).settings.local_only;
+    cx.observe(&state, move |state, cx| {
+        let settings = &state.read(cx).settings;
+        if settings.recognize_service != recognition || settings.local_only != local_only {
+            recognition.clone_from(&settings.recognize_service);
+            local_only = settings.local_only;
+            update_tray_labels(settings);
+        }
+    })
+    .detach();
     install_hotkeys(sender.clone(), &state.read(cx).settings);
     install_watcher(sender.clone(), state.read(cx).store.path());
     spawn_command_loop(cx, state.downgrade(), receiver);
@@ -114,8 +126,12 @@ fn install_local_interface(cx: &mut App, state: WeakEntity<AppState>) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(request) = receiver.recv().await {
             match request {
-                crate::server::UiRequest::Translate(text) => {
-                    let _ = state.update(cx, |state, cx| state.translate_in_panel(text, cx));
+                crate::server::UiRequest::Translate(input) => {
+                    input.dispatch(|text| {
+                        state
+                            .update(cx, |state, cx| state.translate_in_panel(text, cx))
+                            .unwrap_or(false)
+                    });
                 }
                 #[cfg(target_os = "macos")]
                 crate::server::UiRequest::Card { args, reply } => {
@@ -442,12 +458,21 @@ pub fn update_version_label(status: &ribotran_core::update::Status) {
         if let Some(item) = item.borrow().as_ref() {
             match status {
                 ribotran_core::update::Status::Available(tag) => {
-                    item.set_text(format!("设置…  可在「接入与关于」下载 {tag}"))
+                    item.set_text(format!("设置…  可在「关于」下载 {tag}"))
                 }
                 _ => item.set_text("设置…"),
             }
         }
     });
+}
+
+fn capture_menu_label(settings: &ribotran_core::config::Settings) -> String {
+    let destination = crate::state::privacy::capture_destination(settings);
+    menu_label(
+        &format!("截图翻译 · {destination}"),
+        settings,
+        ShortcutAction::CaptureText,
+    )
 }
 
 fn install_tray(sender: Sender<Command>, settings: &ribotran_core::config::Settings) {
@@ -470,12 +495,7 @@ fn install_tray(sender: Sender<Command>, settings: &ribotran_core::config::Setti
     let menu = Menu::new();
     let show = MenuItem::with_id("show", "显示 RiboTran", true, None);
     let selection = MenuItem::with_id("selection", "划词翻译", true, None);
-    let capture = MenuItem::with_id(
-        "capture",
-        menu_label("截图翻译", settings, ShortcutAction::CaptureText),
-        true,
-        None,
-    );
+    let capture = MenuItem::with_id("capture", capture_menu_label(settings), true, None);
     let layer = MenuItem::with_id(
         "layer",
         menu_label("原处翻译", settings, ShortcutAction::TranslationLayer),
@@ -586,11 +606,7 @@ fn update_tray_labels(settings: &ribotran_core::config::Settings) {
         let Some((capture, layer)) = borrowed.as_ref() else {
             return;
         };
-        capture.set_text(menu_label(
-            "截图翻译",
-            settings,
-            ShortcutAction::CaptureText,
-        ));
+        capture.set_text(capture_menu_label(settings));
         layer.set_text(menu_label(
             "原处翻译",
             settings,
@@ -625,6 +641,19 @@ fn unregister_all() {
     }
 }
 
+pub(crate) fn shortcut_issue(action: ShortcutAction) -> Option<&'static str> {
+    if HOTKEY_MANAGER.with(|slot| slot.borrow().is_none()) {
+        return Some("全局快捷键不可用，请从菜单操作");
+    }
+    HOTKEY_ISSUES.with(|issues| issues.borrow().get(action.key()).copied())
+}
+
+fn shortcut_issue_for(action: ShortcutAction, reason: &'static str) {
+    HOTKEY_ISSUES.with(|issues| {
+        issues.borrow_mut().entry(action.key()).or_insert(reason);
+    });
+}
+
 fn register_hotkeys(settings: &ribotran_core::config::Settings) {
     let entries = [
         (ShortcutAction::ShowPanel, Command::TogglePanel),
@@ -633,6 +662,7 @@ fn register_hotkeys(settings: &ribotran_core::config::Settings) {
         (ShortcutAction::ImproveSelection, Command::ImproveSelection),
     ];
     let mut commands = HashMap::new();
+    HOTKEY_ISSUES.with(|issues| issues.borrow_mut().clear());
     HOTKEY_MANAGER.with(|slot| {
         let manager = slot.borrow();
         let Some(manager) = manager.as_ref() else {
@@ -644,11 +674,13 @@ fn register_hotkeys(settings: &ribotran_core::config::Settings) {
                 continue;
             };
             let Some(hotkey) = hotkey_for(shortcut) else {
+                shortcut_issue_for(action, "系统无法识别，请换一个组合");
                 eprintln!("无法识别快捷键：{}", shortcut.configuration_text());
                 continue;
             };
             let id = hotkey.id();
             if let Err(error) = manager.register(hotkey) {
+                shortcut_issue_for(action, "注册失败，可能已被其他应用占用");
                 eprintln!("无法注册快捷键 {}：{error}", shortcut.configuration_text());
                 continue;
             }
@@ -662,6 +694,11 @@ fn register_hotkeys(settings: &ribotran_core::config::Settings) {
                 if manager.register(hotkey).is_ok() {
                     commands.insert(id, Command::LayerWindow);
                     registered.push(hotkey);
+                } else {
+                    shortcut_issue_for(
+                        ShortcutAction::TranslationLayer,
+                        "整窗快捷键注册失败，请换一个组合",
+                    );
                 }
             }
         }

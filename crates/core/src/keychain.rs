@@ -301,6 +301,42 @@ pub fn unavailable_service_secrets(settings: &Settings) -> (ServiceSecrets, Serv
     collect_secrets(settings, None, |_, _, _| Err(KeychainError::Unavailable))
 }
 
+/// Check the same fields used by the reader before scheduling work. With
+/// no credential reads, the listener can start with its final snapshot.
+pub fn needs_credential_read(settings: &Settings) -> bool {
+    settings.server_auth_required
+        || settings.model.resolved_auth() != ModelAuthentication::None
+        || service_secret_fields(settings).next().is_some()
+}
+
+fn service_secret_fields(
+    settings: &Settings,
+) -> impl Iterator<Item = (ServiceKind, &str, &'static str)> {
+    [
+        (ServiceKind::Translate, &settings.translate_service),
+        (ServiceKind::Recognize, &settings.recognize_service),
+        (ServiceKind::Tts, &settings.tts_service),
+        (ServiceKind::Collection, &settings.collection_service),
+    ]
+    .into_iter()
+    .flat_map(move |(kind, selected)| {
+        // Settings::normalized already deduplicates entries within each kind.
+        let ids = settings
+            .services
+            .iter()
+            .filter(move |entry| entry.kind == kind && entry.id != *selected)
+            .map(|entry| entry.id.as_str())
+            .chain(std::iter::once(selected.as_str()));
+        ids.filter(|id| *id != MODEL_SERVICE).flat_map(move |id| {
+            service::definition(kind, id)
+                .into_iter()
+                .flat_map(|definition| definition.fields)
+                .filter(|field| field.secret)
+                .map(move |field| (kind, id, field.key))
+        })
+    })
+}
+
 fn collect_secrets(
     settings: &Settings,
     retry: Option<&ServiceErrors>,
@@ -308,36 +344,17 @@ fn collect_secrets(
 ) -> (ServiceSecrets, ServiceErrors) {
     let mut secrets = ServiceSecrets::new();
     let mut errors = ServiceErrors::new();
-    for (kind, selected) in [
-        (ServiceKind::Translate, &settings.translate_service),
-        (ServiceKind::Recognize, &settings.recognize_service),
-        (ServiceKind::Tts, &settings.tts_service),
-        (ServiceKind::Collection, &settings.collection_service),
-    ] {
-        // Settings::normalized already deduplicates entries within each kind.
-        let ids = settings
-            .services
-            .iter()
-            .filter(|entry| entry.kind == kind && entry.id != *selected)
-            .map(|entry| entry.id.as_str())
-            .chain(std::iter::once(selected.as_str()));
-        for id in ids.filter(|id| *id != MODEL_SERVICE) {
-            if retry.is_some_and(|failed| !failed.contains_key(&(kind, id.to_owned()))) {
-                continue;
+    for (kind, id, field) in service_secret_fields(settings) {
+        if retry.is_some_and(|failed| !failed.contains_key(&(kind, id.to_owned()))) {
+            continue;
+        }
+        match read(kind, id, field) {
+            Ok(Some(value)) if !value.is_empty() => {
+                secrets.insert((kind, id.to_string(), field.to_string()), value);
             }
-            let Some(definition) = service::definition(kind, id) else {
-                continue;
-            };
-            for field in definition.fields.iter().filter(|field| field.secret) {
-                match read(kind, id, field.key) {
-                    Ok(Some(value)) if !value.is_empty() => {
-                        secrets.insert((kind, id.to_string(), field.key.to_string()), value);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        errors.entry((kind, id.into())).or_insert(error);
-                    }
-                }
+            Ok(_) => {}
+            Err(error) => {
+                errors.entry((kind, id.into())).or_insert(error);
             }
         }
     }
@@ -368,6 +385,38 @@ mod tests {
         assert_eq!(issue, KeychainError::Mac(-25293));
         assert!(issue.guidance().contains("登录"));
         assert!(KeychainError::Mac(-128).recovery().contains("取消"));
+    }
+
+    #[test]
+    fn startup_tracks_selected_services_optional_accounts_and_tokens() {
+        let mut settings = Settings {
+            model: ModelConfig {
+                auth: Some(ModelAuthentication::None),
+                ..Default::default()
+            },
+            translate_service: "google".into(),
+            collection_service: "anki".into(),
+            services: vec![service::ServiceEntry::new(ServiceKind::Translate, "qwen3")],
+            ..Settings::default()
+        };
+        assert!(!needs_credential_read(&settings));
+        let _ = collect_secrets(&settings, None, |_, _, _| {
+            panic!("unexpected credential read")
+        });
+        settings.server_auth_required = true;
+        assert!(needs_credential_read(&settings));
+        settings.server_auth_required = false;
+        settings.model.auth = Some(ModelAuthentication::Bearer);
+        assert!(needs_credential_read(&settings));
+        settings.model.auth = Some(ModelAuthentication::None);
+        settings.services.push(service::ServiceEntry::new(
+            ServiceKind::Recognize,
+            "tencent",
+        ));
+        assert!(needs_credential_read(&settings));
+        settings.services.clear();
+        settings.collection_service = "eudic".into();
+        assert!(needs_credential_read(&settings));
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl From<&ribotran_core::Settings> for ConnectionSnapshot {
     fn from(settings: &ribotran_core::Settings) -> Self {
         Self {
             port: settings.server_port,
-            lan: settings.server_lan,
+            lan: settings.server_lan && !settings.local_only,
             auth: settings.server_auth_required,
             origins: settings.server_allowed_origins.clone(),
         }
@@ -219,6 +219,47 @@ fn http_command(tool: Tool, base: &str, auth: bool, body: &str) -> String {
 }
 
 impl SettingsView {
+    fn toggle_server(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.model.read(cx).settings.server_enabled;
+        if enabled && self.is_open_service_dirty(cx) {
+            self.fail("请先保存或放弃连接设置，再开启 HTTP 服务。");
+            cx.notify();
+            return;
+        }
+        self.clear_open_test();
+        let saved = self.model.update(cx, |state, cx| {
+            let mut next = state.settings.clone();
+            next.server_enabled = enabled;
+            state.store.save(&next)?;
+            state.settings = next;
+            state.reconcile_server(cx);
+            cx.notify();
+            Ok::<_, anyhow::Error>(())
+        });
+        if let Err(error) = saved {
+            self.fail(format!("开放服务开关保存失败：{error}"));
+            cx.notify();
+            return;
+        }
+        if enabled && self.model.read(cx).server.is_none() {
+            let reason = self
+                .model
+                .read(cx)
+                .server_error
+                .clone()
+                .unwrap_or_else(|| "开放服务没有启动，端口可能被占用".to_string());
+            self.fail(reason);
+            cx.notify();
+        } else {
+            self.say(if enabled {
+                "已开启开放服务"
+            } else {
+                "已关闭开放服务"
+            });
+            cx.notify();
+        }
+    }
+
     pub(super) fn load_open_service_form(&mut self, cx: &mut Context<Self>) {
         self.clear_open_test();
         let saved = ConnectionSnapshot::from(&self.model.read(cx).settings);
@@ -234,6 +275,13 @@ impl SettingsView {
         self.server_origins_input
             .update(cx, |input, cx| input.set_text(origins_text, cx));
         self.open_snapshot = saved;
+    }
+
+    /// Enabling local processing turns off LAN access immediately. Preserve
+    /// edits to the port, origins and credentials without staging a LAN restart.
+    pub(super) fn restrict_connection_draft(&mut self) {
+        self.open_snapshot.lan = false;
+        self.server_lan_draft = false;
     }
 
     pub(super) fn is_open_service_dirty(&self, cx: &App) -> bool {
@@ -309,6 +357,11 @@ impl SettingsView {
     }
 
     fn set_lan_draft(&mut self, lan: bool, cx: &mut Context<Self>) {
+        if lan && self.model.read(cx).settings.local_only {
+            self.fail("仅限本机处理，局域网共享已关闭。");
+            cx.notify();
+            return;
+        }
         if self.server_lan_draft == lan {
             return;
         }
@@ -376,7 +429,7 @@ impl SettingsView {
         self.clear_open_test();
         self.server_token_clear = true;
         self.server_auth_draft = false;
-        self.keep_hint("保存后将清除钥匙串中的访问令牌");
+        self.keep_hint("保存后将清除系统凭据库中的访问令牌");
         cx.notify();
     }
 
@@ -405,7 +458,7 @@ impl SettingsView {
                 self.select_tab(SettingsTab::Actions, cx);
                 self.action_scroll.set_offset(Default::default());
                 if self.selected_action.as_deref() == Some(TRANSLATE_ID)
-                    && !self.is_dirty(cx)
+                    && !self.action_dirty(cx)
                     && !self.preview.as_ref().is_some_and(PreviewRecord::is_running)
                 {
                     self.select_action(ribotran_core::config::IMPROVE_ID.into(), cx);
@@ -441,7 +494,7 @@ impl SettingsView {
         };
         let id = id.to_owned();
         if tab == SettingsTab::Translate {
-            self.recognition_open = kind == ServiceKind::Recognize;
+            self.translation_section = TranslationSection::for_service(kind);
         }
         self.select_tab(tab, cx);
         if !id.is_empty() {
@@ -663,7 +716,7 @@ impl SettingsView {
             .unwrap_or_else(|| format!("http://127.0.0.1:{}", settings.server_port));
         let selected = self.open_section;
         let dirty = self.is_open_service_dirty(cx);
-        let scope = if settings.server_lan {
+        let scope = if settings.server_lan && !settings.local_only {
             "局域网"
         } else {
             "仅本机"
@@ -1016,7 +1069,10 @@ impl SettingsView {
         let auth = self.server_auth_draft;
         let saved = has_saved_token && !self.server_token_clear;
         let entered = !self.server_token_input.read(cx).text().trim().is_empty();
-        let scope_hint = if lan {
+        let local_only = self.model.read(cx).settings.local_only;
+        let scope_hint = if local_only {
+            "已开启「仅限本机处理」，仅本机应用可连接。"
+        } else if lan {
             "允许局域网连接。HTTP 为明文，仅在可信网络使用。处理范围由服务和请求权限决定。"
         } else {
             "仅本机应用可连接。处理范围由所选服务和请求权限决定。"
@@ -1036,6 +1092,7 @@ impl SettingsView {
                 TextButton::new(id, title)
                     .keyboard()
                     .variant(TextButtonVariant::Segment)
+                    .disabled(value && local_only)
                     .selected(lan == value)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_lan_draft(value, cx)))
             }),
@@ -1083,7 +1140,7 @@ impl SettingsView {
                     div()
                         .text_size(px(ui::CAPTION))
                         .text_color(theme.text_secondary)
-                        .child("扩展固定端口"),
+                        .child("默认端口"),
                 )
             });
         let auth_control = div()
@@ -1167,7 +1224,8 @@ impl SettingsView {
                 theme,
                 "端口",
                 port_control,
-                (port != "60828").then(|| "浏览器扩展使用固定端口 60828。".into()),
+                (port != "60828")
+                    .then(|| "请在扩展的「本机连接」里填入相同端口，再点「测试连接」。".into()),
             ))
             .child(field_row(
                 theme,
@@ -1464,6 +1522,22 @@ fn local_example_label(tool: Tool, args: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn connection_scope_follows_local_processing_without_resetting_the_port() {
+        let mut settings = ribotran_core::Settings {
+            server_lan: true,
+            server_port: 51234,
+            server_auth_required: true,
+            ..Default::default()
+        };
+        assert!(ConnectionSnapshot::from(&settings).lan);
+        settings.local_only = true;
+        let snapshot = ConnectionSnapshot::from(&settings);
+        assert!(!snapshot.lan);
+        assert_eq!(snapshot.port, 51234);
+        assert!(snapshot.auth);
+    }
 
     #[test]
     fn navigation_lists_every_tool_once_and_keeps_writes_separate() {

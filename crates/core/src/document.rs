@@ -11,11 +11,16 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use encoding_rs::Encoding;
-use roxmltree::{Document as Xml, Node};
+use roxmltree::Document as Xml;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+mod markup;
 mod pdf;
+mod rich_text;
+mod segments;
+
+pub use segments::Translations;
 
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
 const XML_LIMIT: u64 = 64 * 1024 * 1024;
@@ -125,19 +130,25 @@ pub struct Document {
     pub format: Format,
     pub title: String,
     pub blocks: Vec<Block>,
+    spans: Vec<Vec<std::ops::Range<usize>>>,
+    layout: rich_text::Layout,
     source: Source,
 }
 
 enum Source {
-    Text,
+    Extracted,
     // Markup outside the numbered text spans never reaches a translator.
     Markup {
         original: String,
         cues: Vec<std::ops::Range<usize>>,
+        utf8_bom: bool,
     },
     /// The original package, kept so the translated copy can keep everything the text
     /// does not touch.
-    Package(Vec<u8>),
+    Package {
+        bytes: Vec<u8>,
+        parts: Vec<rich_text::Part>,
+    },
 }
 
 impl Document {
@@ -147,13 +158,14 @@ impl Document {
         if !matches!(self.format, Format::Srt | Format::Vtt) {
             return None;
         }
-        let Source::Markup { original, cues } = &self.source else {
+        let Source::Markup { original, cues, .. } = &self.source else {
             return None;
         };
         let header = original
             .get(..cues.get(index)?.start)?
-            .lines()
-            .next_back()?;
+            .trim_end_matches(['\r', '\n'])
+            .rsplit(['\r', '\n'])
+            .next()?;
         let (start, end) = header.split_once("-->")?;
         Some((start.trim(), end.split_whitespace().next()?))
     }
@@ -209,44 +221,93 @@ impl Document {
             .and_then(|name| name.to_str())
             .unwrap_or("文档")
             .to_string();
+        let mut spans = Vec::new();
+        let mut layout = rich_text::Layout::default();
         let (blocks, source) = match format {
-            Format::Text => (paragraphs(&decode_text(&bytes)), Source::Text),
+            Format::Text => {
+                let original = decode_text(&bytes);
+                let cues = paragraph_ranges(&original);
+                let blocks = cues
+                    .iter()
+                    .map(|range| Block {
+                        kind: BlockKind::Paragraph,
+                        text: original[range.clone()].replace("\r\n", "\n"),
+                    })
+                    .collect();
+                (
+                    blocks,
+                    Source::Markup {
+                        original,
+                        cues,
+                        utf8_bom: bytes.starts_with(b"\xef\xbb\xbf"),
+                    },
+                )
+            }
             Format::Markdown => {
                 let original = decode_text(&bytes);
-                let (blocks, cues) = markdown_blocks(&original);
-                (blocks, Source::Markup { original, cues })
+                let parsed = markup::markdown(&original)?;
+                spans = parsed.spans;
+                (
+                    parsed.blocks,
+                    Source::Markup {
+                        original,
+                        cues: parsed.cues,
+                        utf8_bom: bytes.starts_with(b"\xef\xbb\xbf"),
+                    },
+                )
             }
             Format::Srt | Format::Vtt => {
                 let original = decode_text(&bytes);
                 let cues = parse_subtitles(&original, format == Format::Vtt);
                 let blocks = cues
                     .iter()
-                    .map(|cue| Block {
-                        kind: BlockKind::Cue,
-                        text: original[cue.clone()].replace("\r\n", "\n"),
+                    .map(|cue| {
+                        let text = original[cue.clone()].to_owned();
+                        let edits = markup::subtitle_spans(&text);
+                        let kind = if edits.is_empty() {
+                            BlockKind::Code
+                        } else {
+                            BlockKind::Cue
+                        };
+                        spans.push(edits);
+                        Block { kind, text }
                     })
                     .collect();
-                (blocks, Source::Markup { original, cues })
+                (
+                    blocks,
+                    Source::Markup {
+                        original,
+                        cues,
+                        utf8_bom: bytes.starts_with(b"\xef\xbb\xbf"),
+                    },
+                )
             }
-            Format::Docx => {
-                let text = package_text(&bytes, "word/document.xml")?;
-                let blocks = docx_blocks(&text)?;
-                (blocks, Source::Package(bytes))
-            }
-            Format::Epub => {
+            Format::Docx | Format::Epub => {
                 let mut archive = open_archive(&bytes)?;
-                let files = epub_text_files_from_archive(&mut archive)?;
+                let files = if format == Format::Docx {
+                    vec!["word/document.xml".to_owned()]
+                } else {
+                    epub_text_files_from_archive(&mut archive)?
+                };
                 if supplied && files.len() > 512 {
                     return Err(DocumentError::Package(
                         "请拆分 EPUB 或检查重复章节。".into(),
                     ));
                 }
                 let mut blocks = Vec::new();
-                for file in &files {
-                    let text = read_archive_entry(&mut archive, file)?;
-                    blocks.extend(epub_blocks(&text)?);
+                let mut parts = Vec::new();
+                for file in files {
+                    let text = read_archive_entry(&mut archive, &file)?;
+                    parts.push(rich_text::Part::read(
+                        file,
+                        &text,
+                        format,
+                        &mut blocks,
+                        &mut spans,
+                        &mut layout,
+                    )?);
                 }
-                (blocks, Source::Package(bytes))
+                (blocks, Source::Package { bytes, parts })
             }
             Format::Pdf => (
                 std::panic::catch_unwind(|| pdf::blocks(&bytes))
@@ -256,7 +317,7 @@ impl Document {
                     .map_err(|_| {
                         DocumentError::Package("PDF 读取失败，请检查文件是否加密或损坏。".into())
                     })?,
-                Source::Text,
+                Source::Extracted,
             ),
         };
         if blocks.iter().all(|block| block.text.trim().is_empty()) {
@@ -269,18 +330,34 @@ impl Document {
             };
             return Err(DocumentError::Unsupported(message.to_owned()));
         }
+        if matches!(format, Format::Text | Format::Pdf) {
+            spans = blocks.iter().map(segments::plain_spans).collect();
+        }
         Ok(Self {
             path: path.to_path_buf(),
             format,
             title,
             blocks,
+            spans,
+            layout,
             source,
         })
     }
 
     /// Write the translated copy next to `out`. Blocks without a translation keep their
     /// source text, so a partial result is still a complete document.
+    /// Whole-block input is supported when each changed paragraph has one
+    /// editable span. For rich text use [`Self::translation_segments`] and
+    /// [`Self::save_translations`] to keep links and styles attached.
     pub fn save(&self, translations: &[Option<String>], out: &Path) -> Result<(), DocumentError> {
+        self.save_translations(&self.whole_blocks(translations)?, out)
+    }
+
+    pub fn save_translations(
+        &self,
+        translations: &Translations,
+        out: &Path,
+    ) -> Result<(), DocumentError> {
         if out == self.path
             || (out.exists()
                 && self.path.exists()
@@ -290,30 +367,32 @@ impl Document {
         {
             return Err(DocumentError::Io("请选择其他文件名，保留源文件".into()));
         }
-        write_file(out, &self.render(translations)?)
+        write_file(out, &self.render_translations(translations)?)
     }
 
     /// Preserve the same structural markup for a file export and a headless reply.
+    /// Returns [`DocumentError::Unsupported`] if a translated block crosses
+    /// multiple editable spans. Pass individual [`Self::translation_segments`]
+    /// results to [`Self::render_translations`] for those documents.
     pub fn render(&self, translations: &[Option<String>]) -> Result<Vec<u8>, DocumentError> {
-        let text = |index: usize| -> &str {
-            translations
-                .get(index)
-                .and_then(|value| value.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(&self.blocks[index].text)
-        };
+        self.render_translations(&self.whole_blocks(translations)?)
+    }
+
+    pub fn render_translations(
+        &self,
+        translations: &Translations,
+    ) -> Result<Vec<u8>, DocumentError> {
         match (&self.source, self.format) {
             // A PDF's text is saved as Markdown: there is no writer here that could put
             // the translation back on the original page.
-            (Source::Text, Format::Text | Format::Pdf) => {
+            (Source::Extracted, Format::Pdf) => {
                 let body = self
                     .blocks
                     .iter()
                     .enumerate()
                     .map(|(index, block)| {
                         if block.translatable() {
-                            text(index)
+                            translations.get(index).unwrap_or(&block.text)
                         } else {
                             &block.text
                         }
@@ -322,71 +401,56 @@ impl Document {
                     .join("\n\n");
                 Ok(format!("{}\n", body.trim_end()).into_bytes())
             }
-            (Source::Markup { original, cues }, Format::Markdown | Format::Srt | Format::Vtt) => {
+            (
+                Source::Markup {
+                    original,
+                    cues,
+                    utf8_bom,
+                },
+                Format::Text | Format::Markdown | Format::Srt | Format::Vtt,
+            ) => {
                 // Keep heading delimiters, fences, cue timing, and untranslated passages.
                 let mut body = String::with_capacity(original.len());
+                if *utf8_bom {
+                    body.push('\u{feff}');
+                }
                 let mut cursor = 0;
-                for ((cue, translation), block) in cues.iter().zip(translations).zip(&self.blocks) {
-                    if !block.translatable() {
-                        continue;
-                    }
-                    let Some(value) = translation
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                    else {
+                for (index, cue) in cues.iter().enumerate() {
+                    let Some(value) = translations.get(index) else {
                         continue;
                     };
                     body.push_str(&original[cursor..cue.start]);
-                    if matches!(block.kind, BlockKind::Heading(_)) {
-                        body.push_str(&value.lines().collect::<Vec<_>>().join(" "));
-                    } else if original[cue.clone()].contains("\r\n")
-                        || original[..cue.start].ends_with("\r\n")
-                    {
-                        body.push_str(&value.replace("\r\n", "\n").replace('\n', "\r\n"));
+                    if self.format == Format::Text {
+                        write_paragraph(&mut body, &original[cue.clone()], value);
                     } else {
                         body.push_str(value);
                     }
                     cursor = cue.end;
                 }
                 body.push_str(&original[cursor..]);
+                // The text API historically terminates its output with a newline.
+                // A desktop file keeps the source's final line exactly as written.
+                if self.format == Format::Text
+                    && self.path.as_os_str().is_empty()
+                    && !body.ends_with(['\n', '\r'])
+                {
+                    body.push('\n');
+                }
                 Ok(body.into_bytes())
             }
-            (Source::Package(bytes), Format::Docx) => {
-                let xml = package_text(bytes, "word/document.xml")?;
-                let blocks = self.translations_for_blocks(translations);
-                let rewritten = rewrite_docx(&xml, &blocks)?;
-                rewrite_package_many(
-                    bytes,
-                    &[("word/document.xml".to_string(), rewritten.into_bytes())],
-                )
-            }
-            (Source::Package(bytes), Format::Epub) => {
+            (Source::Package { bytes, parts }, Format::Docx | Format::Epub) => {
                 let mut archive = open_archive(bytes)?;
-                let files = epub_text_files_from_archive(&mut archive)?;
-                let mut remaining: Vec<Option<String>> = self
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, block)| {
-                        if block.translatable() {
-                            translations
-                                .get(index)
-                                .cloned()
-                                .flatten()
-                                .map(|value| value.trim().to_string())
-                                .filter(|value| !value.is_empty())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
                 let mut changed = Vec::new();
-                for file in files {
-                    let xml = read_archive_entry(&mut archive, &file)?;
-                    let (rewritten, consumed) = rewrite_epub_file(&xml, &remaining)?;
-                    remaining.drain(..consumed.min(remaining.len()));
-                    changed.push((file, rewritten.into_bytes()));
+                for part in parts {
+                    let xml = read_archive_entry(&mut archive, &part.name)?;
+                    if let Some(rewritten) =
+                        part.rewrite(&xml, translations, &self.blocks, &self.spans)
+                    {
+                        changed.push((part.name.clone(), rewritten.into_bytes()));
+                    }
+                }
+                if changed.is_empty() {
+                    return Ok(bytes.clone());
                 }
                 rewrite_package_many(bytes, &changed)
             }
@@ -394,24 +458,6 @@ impl Document {
                 "这个格式不能保存译文".to_string(),
             )),
         }
-    }
-
-    fn translations_for_blocks(&self, translations: &[Option<String>]) -> Vec<Option<String>> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| {
-                if !block.translatable() {
-                    return None;
-                }
-                translations
-                    .get(index)
-                    .cloned()
-                    .flatten()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            })
-            .collect()
     }
 
     /// The filename the save dialog starts with: the source name, the target language's
@@ -511,124 +557,60 @@ fn decode_text(bytes: &[u8]) -> String {
     text.into_owned()
 }
 
-/// Blank-line-separated paragraphs. A file without blank lines still becomes several
-/// blocks when it is long enough for one request, so a wall of text can be translated.
-fn paragraphs(text: &str) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    for part in text.replace("\r\n", "\n").split("\n\n") {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
+/// Keep the original terminator with each physical line, including CRLF.
+fn text_lines(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
         }
-        if part.chars().count() > 3_000 {
-            for line in part.split('\n') {
-                let line = line.trim();
-                if !line.is_empty() {
-                    blocks.push(Block {
-                        kind: BlockKind::Paragraph,
-                        text: line.to_string(),
-                    });
-                }
-            }
-            continue;
-        }
-        blocks.push(Block {
-            kind: BlockKind::Paragraph,
-            text: part.to_string(),
+        let end = text.find(['\r', '\n']).map_or(text.len(), |i| {
+            i + if text[i..].starts_with("\r\n") { 2 } else { 1 }
         });
-    }
-    blocks
+        let (line, rest) = text.split_at(end);
+        text = rest;
+        Some(line)
+    })
 }
 
-fn markdown_blocks(text: &str) -> (Vec<Block>, Vec<std::ops::Range<usize>>) {
-    let mut spans = Vec::new();
-    let mut fence = None;
-    let mut start = 0;
+/// Translate a paragraph as one passage. Long paragraphs keep the existing
+/// per-line jobs, each anchored to its source range for a partial save.
+fn paragraph_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut first = 0;
     let mut offset = 0;
-    // Keep original byte offsets, including CRLF, indentation and closing ATX markers.
-    let mut push = |kind, from: usize, end: usize| {
-        let raw = &text[from..end];
-        let body = if kind == BlockKind::Code {
-            raw.trim_end()
-        } else {
-            raw.trim()
-        };
-        if !body.is_empty() {
-            let at = if kind == BlockKind::Code {
-                from
-            } else {
-                from + raw.len() - raw.trim_start().len()
-            };
-            spans.push((
-                Block {
-                    kind,
-                    text: body.replace("\r\n", "\n"),
-                },
-                at..at + body.len(),
-            ));
-        }
-    };
-    for raw in text.split_inclusive('\n') {
-        let previous = offset;
-        offset += raw.len();
-        let line = raw.trim_end_matches(['\n', '\r']);
-        let trimmed = line.trim_start();
-        if let Some((marker, width)) = fence {
-            let rest = trimmed.trim_start_matches(marker);
-            if trimmed.len() - rest.len() >= width && rest.trim().is_empty() {
-                push(BlockKind::Code, start, offset);
-                start = offset;
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(marker @ ('`' | '~')) = trimmed.chars().next()
-            && trimmed.len() - trimmed.trim_start_matches(marker).len() >= 3
-        {
-            push(BlockKind::Paragraph, start, previous);
-            start = previous;
-            fence = Some((
-                marker,
-                trimmed.len() - trimmed.trim_start_matches(marker).len(),
-            ));
-            continue;
-        }
+    for line in text_lines(text).chain([""]) {
+        let trimmed = line.trim();
         if trimmed.is_empty() {
-            push(BlockKind::Paragraph, start, previous);
-            start = offset;
-            continue;
-        }
-        let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
-        if (1..=6).contains(&hashes)
-            && (trimmed.len() == hashes || trimmed[hashes..].starts_with([' ', '\t']))
-        {
-            push(BlockKind::Paragraph, start, previous);
-            let after = &trimmed[hashes..];
-            let prefix = previous + line.len() - after.len();
-            let without_hashes = after.trim_end().trim_end_matches('#');
-            let title = if without_hashes.ends_with([' ', '\t']) {
-                without_hashes
-            } else {
-                after
-            };
-            push(
-                BlockKind::Heading(hashes as u8),
-                prefix,
-                prefix + title.len(),
-            );
-            start = offset;
-        }
-    }
-    push(
-        if fence.is_some() {
-            BlockKind::Code
+            if ranges.len() > first + 1 {
+                let range = ranges[first].start..ranges[ranges.len() - 1].end;
+                if text[range.clone()].chars().nth(3_000).is_none() {
+                    ranges.truncate(first + 1);
+                    ranges[first] = range;
+                }
+            }
+            first = ranges.len();
         } else {
-            BlockKind::Paragraph
-        },
-        start,
-        text.len(),
-    );
-    spans.into_iter().unzip()
+            let start = offset + line.len() - line.trim_start().len();
+            ranges.push(start..start + trimmed.len());
+        }
+        offset += line.len();
+    }
+    ranges
+}
+
+fn write_paragraph(output: &mut String, original: &str, value: &str) {
+    // When the provider kept the line count, every indentation and trailing
+    // space has a matching place. A reflowed sentence keeps its new line count.
+    if !original.contains(['\r', '\n']) || text_lines(original).count() != text_lines(value).count()
+    {
+        output.push_str(value);
+        return;
+    }
+    for (source, translated) in text_lines(original).zip(text_lines(value)) {
+        output.push_str(&source[..source.len() - source.trim_start().len()]);
+        output.push_str(translated.trim());
+        output.push_str(&source[source.trim_end().len()..]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +623,7 @@ fn parse_subtitles(text: &str, vtt: bool) -> Vec<std::ops::Range<usize>> {
     let mut offset = 0;
     let mut block_start = 0;
     // A final empty line flushes a cue even when the file lacks a trailing newline.
-    for line in text.split_inclusive('\n').chain([""]) {
+    for line in text_lines(text).chain([""]) {
         let end = offset;
         offset += line.len();
         if !line.trim().is_empty() {
@@ -659,7 +641,7 @@ fn parse_subtitles(text: &str, vtt: bool) -> Vec<std::ops::Range<usize>> {
             continue;
         }
         // A cue starts with an optional identifier, then its timing line.
-        for header in block.split_inclusive('\n').take(2) {
+        for header in text_lines(block).take(2) {
             begin += header.len();
             if header.contains("-->") {
                 let len = text[begin..end].trim_end().len();
@@ -677,11 +659,6 @@ fn parse_subtitles(text: &str, vtt: bool) -> Vec<std::ops::Range<usize>> {
 // Packages: docx and epub
 // ---------------------------------------------------------------------------
 
-fn package_text(bytes: &[u8], name: &str) -> Result<String, DocumentError> {
-    let entry = read_package_entry(bytes, name)?;
-    Ok(entry)
-}
-
 fn xml_error(section: &str, error: roxmltree::Error) -> DocumentError {
     let pos = error.pos();
     DocumentError::Package(format!(
@@ -695,6 +672,7 @@ fn open_archive(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, DocumentError
         .map_err(|_| DocumentError::Package("压缩包损坏或格式有误，请重新导出文档。".into()))
 }
 
+#[cfg(test)]
 fn read_package_entry(bytes: &[u8], name: &str) -> Result<String, DocumentError> {
     let mut archive = open_archive(bytes)?;
     read_archive_entry(&mut archive, name)
@@ -732,75 +710,6 @@ fn read_archive_entry_limited(
     }
     String::from_utf8(bytes)
         .map_err(|_| DocumentError::Package("无法读取文档内容，请检查文件是否损坏。".into()))
-}
-
-// Word field instructions, tracked deletions and nested text boxes have their own
-// semantics. Read and write the same visible runs belonging to this paragraph.
-fn word_paragraphs<'a, 'input>(
-    document: &'a Xml<'input>,
-) -> impl Iterator<Item = Node<'a, 'input>> {
-    let namespace = document.root_element().tag_name().namespace();
-    document.descendants().filter(move |node| {
-        node.is_element()
-            && node.tag_name().namespace() == namespace
-            && node.tag_name().name() == "p"
-    })
-}
-
-fn word_text_nodes<'a, 'input>(
-    paragraph: Node<'a, 'input>,
-) -> impl Iterator<Item = Node<'a, 'input>> {
-    let namespace = paragraph.tag_name().namespace();
-    paragraph.descendants().filter(move |node| {
-        node.is_text()
-            && node.parent_element().is_some_and(|parent| {
-                parent.tag_name().namespace() == namespace && parent.tag_name().name() == "t"
-            })
-            && node
-                .ancestors()
-                .find(|n| n.is_element() && n.tag_name().name() == "p")
-                == Some(paragraph)
-    })
-}
-
-fn docx_blocks(xml: &str) -> Result<Vec<Block>, DocumentError> {
-    let document = Xml::parse(xml).map_err(|error| xml_error("Word 文档结构", error))?;
-    let mut blocks = Vec::new();
-    for paragraph in word_paragraphs(&document) {
-        let text = word_text_nodes(paragraph)
-            .filter_map(|node| node.text())
-            .collect::<String>();
-        let text = text.trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let kind = paragraph_style(paragraph)
-            .filter(|style| style.to_ascii_lowercase().starts_with("heading"))
-            .and_then(|style| style.chars().last().and_then(|ch| ch.to_digit(10)))
-            .map(|level| BlockKind::Heading(level.min(6) as u8))
-            .unwrap_or(BlockKind::Paragraph);
-        blocks.push(Block { kind, text });
-    }
-    Ok(blocks)
-}
-
-fn paragraph_style(paragraph: Node) -> Option<String> {
-    paragraph
-        .descendants()
-        .find(|node| node.is_element() && node.tag_name().name() == "pStyle")
-        .and_then(|node| {
-            node.attributes()
-                .find(|attribute| attribute.name() == "val")
-                .map(|attribute| attribute.value().to_string())
-        })
-}
-
-fn element_text(element: Node<'_, '_>) -> String {
-    let mut text = String::new();
-    for node in element.descendants().filter(|node| node.is_text()) {
-        text.push_str(node.text().unwrap_or_default());
-    }
-    text.trim().to_string()
 }
 
 /// The XHTML files in reading order, as named inside the package.
@@ -886,120 +795,6 @@ fn resolve_epub_path(base: &str, href: &str) -> Option<String> {
     }
 }
 
-const XHTML_BLOCKS: &[&str] = &[
-    "p",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "li",
-    "blockquote",
-    "td",
-    "th",
-    "dd",
-    "dt",
-    "figcaption",
-];
-
-fn epub_blocks(xml: &str) -> Result<Vec<Block>, DocumentError> {
-    let xml = sanitize_entities(xml);
-    let document = Xml::parse(&xml).map_err(|error| xml_error("EPUB 正文", error))?;
-    let mut blocks = Vec::new();
-    for element in document.descendants().filter(|node| {
-        node.is_element()
-            && XHTML_BLOCKS.contains(&node.tag_name().name())
-            && !has_block_ancestor(*node)
-    }) {
-        let text = element_text(element);
-        if text.trim().is_empty() {
-            continue;
-        }
-        let kind = match element.tag_name().name() {
-            "h1" => BlockKind::Heading(1),
-            "h2" => BlockKind::Heading(2),
-            "h3" => BlockKind::Heading(3),
-            "h4" => BlockKind::Heading(4),
-            "h5" => BlockKind::Heading(5),
-            "h6" => BlockKind::Heading(6),
-            _ => BlockKind::Paragraph,
-        };
-        blocks.push(Block { kind, text });
-    }
-    Ok(blocks)
-}
-
-fn has_block_ancestor(node: Node<'_, '_>) -> bool {
-    node.ancestors()
-        .skip(1)
-        .any(|ancestor| ancestor.is_element() && XHTML_BLOCKS.contains(&ancestor.tag_name().name()))
-}
-
-/// Rewrite every block element in one XHTML file from the run of translations that
-/// belongs to it. Returns the new XML and how many translations it consumed.
-fn rewrite_epub_file(
-    xml: &str,
-    translations: &[Option<String>],
-) -> Result<(String, usize), DocumentError> {
-    let sanitized = sanitize_entities(xml);
-    let document = Xml::parse(&sanitized).map_err(|error| xml_error("EPUB 正文", error))?;
-    let elements: Vec<Node<'_, '_>> = document
-        .descendants()
-        .filter(|node| {
-            node.is_element()
-                && XHTML_BLOCKS.contains(&node.tag_name().name())
-                && !has_block_ancestor(*node)
-                && !element_text(*node).trim().is_empty()
-        })
-        .collect();
-    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut consumed = 0;
-    for element in elements {
-        let Some(translation) = translations.get(consumed).and_then(|value| value.as_ref()) else {
-            consumed += 1;
-            continue;
-        };
-        let text_nodes: Vec<Node> = element
-            .descendants()
-            .filter(|node| node.is_text() && !node.text().unwrap_or_default().trim().is_empty())
-            .collect();
-        for (index, node) in text_nodes.iter().enumerate() {
-            let value = if index == 0 {
-                escape_xml(translation)
-            } else {
-                String::new()
-            };
-            replacements.push((node.range(), value));
-        }
-        consumed += 1;
-    }
-    Ok((apply_replacements(&sanitized, replacements), consumed))
-}
-
-fn rewrite_docx(xml: &str, translations: &[Option<String>]) -> Result<String, DocumentError> {
-    let document = Xml::parse(xml).map_err(|error| xml_error("文档结构", error))?;
-    let mut replacements = Vec::new();
-    let mut translations = translations.iter();
-    for paragraph in word_paragraphs(&document) {
-        let nodes: Vec<_> = word_text_nodes(paragraph).collect();
-        if !nodes
-            .iter()
-            .any(|node| !node.text().unwrap_or_default().trim().is_empty())
-        {
-            continue;
-        }
-        let Some(Some(translation)) = translations.next() else {
-            continue;
-        };
-        let mut value = Some(escape_xml(translation));
-        for node in nodes {
-            replacements.push((node.range(), value.take().unwrap_or_default()));
-        }
-    }
-    Ok(apply_replacements(xml, replacements))
-}
-
 fn apply_replacements(
     xml: &str,
     mut replacements: Vec<(std::ops::Range<usize>, String)>,
@@ -1027,32 +822,14 @@ fn escape_xml(value: &str) -> String {
             '<' => output.push_str("&lt;"),
             '>' => output.push_str("&gt;"),
             // Strip illegal XML 1.0 control characters so saved DOCX/EPUB stays well-formed.
-            '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' => {}
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {}
             _ => output.push(ch),
         }
-    }
-    output
-}
-
-/// XHTML in the wild uses the HTML named entities; an XML parser only knows the five
-/// predefined ones. Rewrite the common rest to numeric references before parsing.
-fn sanitize_entities(xml: &str) -> String {
-    const NAMED: &[(&str, &str)] = &[
-        ("&nbsp;", "&#160;"),
-        ("&mdash;", "&#8212;"),
-        ("&ndash;", "&#8211;"),
-        ("&hellip;", "&#8230;"),
-        ("&rsquo;", "&#8217;"),
-        ("&lsquo;", "&#8216;"),
-        ("&rdquo;", "&#8221;"),
-        ("&ldquo;", "&#8220;"),
-        ("&copy;", "&#169;"),
-        ("&middot;", "&#183;"),
-        ("&deg;", "&#176;"),
-    ];
-    let mut output = xml.to_string();
-    for (from, to) in NAMED {
-        output = output.replace(from, to);
     }
     output
 }
@@ -1158,6 +935,404 @@ mod tests {
 
     use super::*;
 
+    fn word_document(xml: &str) -> Document {
+        Document::from_bytes(Format::Docx, package(&[("word/document.xml", xml)])).unwrap()
+    }
+
+    fn word_xml(bytes: &[u8]) -> String {
+        read_package_entry(bytes, "word/document.xml").unwrap()
+    }
+
+    fn package(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for &(name, content) in files {
+            writer
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn ebook(chapter: &str) -> Vec<u8> {
+        package(&[
+            ("mimetype", "application/epub+zip"),
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="book.opf"/></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>"#,
+            ),
+            ("chapter.xhtml", chapter),
+            ("cover.svg", "<svg/>"),
+        ])
+    }
+
+    fn translate(doc: &Document, pairs: &[(&str, &str)]) -> Translations {
+        let mut results = doc.translations();
+        let mut input = doc.translation_segments().peekable();
+        for &(source, translated) in pairs {
+            let (index, text) = input.next().expect("expected another editable segment");
+            assert_eq!(text, source);
+            let finished = results.push(doc, index, translated.to_string());
+            assert_eq!(
+                finished,
+                input.peek().is_none_or(|&(next, _)| next != index)
+            );
+        }
+        assert_eq!(input.next(), None);
+        results
+    }
+
+    #[test]
+    fn inline_links_follow_the_translated_label_in_both_package_formats() {
+        let docx = r#"<w:document xmlns:w="w" xmlns:r="r"><w:body><w:p><w:r><w:t xml:space="preserve">Please read </w:t></w:r><w:hyperlink r:id="rId7"><w:r><w:rPr><w:b/></w:rPr><w:t>the guide</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> before Friday.</w:t></w:r></w:p></w:body></w:document>"#;
+        let xhtml = r#"<html><body><p>Please read <a href="guide.xhtml?x=1&amp;y=2">the guide</a> before Friday.</p></body></html>"#;
+        let relationship = r#"<Relationship Id="rId7" Target="https://example.org/guide"/>"#;
+        for (format, bytes, name, original) in [
+            (
+                Format::Docx,
+                package(&[
+                    ("word/document.xml", docx),
+                    ("word/_rels/document.xml.rels", relationship),
+                ]),
+                "word/document.xml",
+                docx,
+            ),
+            (Format::Epub, ebook(xhtml), "chapter.xhtml", xhtml),
+        ] {
+            let doc = Document::from_bytes(format, bytes).unwrap();
+            assert_eq!(doc.blocks.len(), 1);
+            let results = translate(
+                &doc,
+                &[
+                    (
+                        "Please read the guide before Friday.",
+                        "请在周五前阅读指南。",
+                    ),
+                    ("Please read", "请阅读"),
+                    ("the guide", "指南"),
+                    ("before Friday.", "周五之前。"),
+                ],
+            );
+            assert_eq!(results.get(0), Some("请在周五前阅读指南。"));
+            let output = doc.render_translations(&results).unwrap();
+            let xml = read_package_entry(&output, name).unwrap();
+            assert_eq!(
+                xml,
+                original
+                    .replace("Please read ", "请在周五前阅读")
+                    .replace("the guide", "指南")
+                    .replace(" before Friday.", "。")
+            );
+            let parsed = Xml::parse(&xml).unwrap();
+            let link = parsed
+                .descendants()
+                .find(|n| matches!(n.tag_name().name(), "hyperlink" | "a"))
+                .unwrap();
+            assert_eq!(
+                link.descendants()
+                    .filter(roxmltree::Node::is_text)
+                    .filter_map(|n| n.text())
+                    .collect::<String>(),
+                "指南"
+            );
+            if format == Format::Docx {
+                assert_eq!(
+                    read_package_entry(&output, "word/_rels/document.xml.rels").unwrap(),
+                    relationship
+                );
+            } else {
+                assert_eq!(read_package_entry(&output, "cover.svg").unwrap(), "<svg/>");
+            }
+            let reopened = Document::from_bytes(format, output).unwrap();
+            assert_eq!(reopened.blocks[0].text, "请在周五前阅读指南。");
+        }
+    }
+
+    #[test]
+    fn word_adds_preserved_spaces_when_translating_to_english() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>请阅读</w:t></w:r><w:hyperlink><w:r><w:t>指南</w:t></w:r></w:hyperlink><w:r><w:t xml:space="default">了解详情。</w:t></w:r></w:p></w:body></w:document>"#;
+        let doc = word_document(xml);
+        let results = translate(
+            &doc,
+            &[
+                ("请阅读指南了解详情。", "Read the guide for details."),
+                ("请阅读", "Read"),
+                ("指南", "the guide"),
+                ("了解详情。", "For details."),
+            ],
+        );
+        let output = word_xml(&doc.render_translations(&results).unwrap());
+        assert!(output.contains(r#"<w:t xml:space="preserve">Read </w:t>"#));
+        assert!(output.contains(r#"<w:t xml:space="preserve"> for details.</w:t>"#));
+        assert_eq!(
+            word_document(&output).blocks[0].text,
+            "Read the guide for details."
+        );
+    }
+
+    #[test]
+    fn adjacent_chinese_runs_separate_english_words_outside_links() {
+        let docx = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>请阅读</w:t></w:r><w:hyperlink><w:r><w:t>指南</w:t></w:r></w:hyperlink></w:p><w:p><w:hyperlink><w:r><w:t>指南</w:t></w:r></w:hyperlink><w:r><w:t>已发布</w:t></w:r></w:p></w:body></w:document>"#;
+        let xhtml = r#"<html><body><p>请阅读<a href="guide">指南</a></p><p><a href="guide">指南</a>已发布</p></body></html>"#;
+        for doc in [
+            word_document(docx),
+            Document::from_bytes(Format::Epub, ebook(xhtml)).unwrap(),
+        ] {
+            let values = translate(
+                &doc,
+                &[
+                    ("请阅读", " Read "),
+                    ("指南", "the guide"),
+                    ("指南", "The guide"),
+                    ("已发布", "is available."),
+                ],
+            );
+            assert_eq!(values.get(0), Some("Read the guide"));
+            assert_eq!(values.get(1), Some("The guide is available."));
+            let bytes = doc.render_translations(&values).unwrap();
+            if doc.format == Format::Docx {
+                let xml = word_xml(&bytes);
+                assert!(xml.contains(r#"<w:t xml:space="preserve">Read </w:t>"#));
+                assert!(xml.contains(r#"<w:t xml:space="preserve"> is available.</w:t>"#));
+            } else {
+                let xml = read_package_entry(&bytes, "chapter.xhtml").unwrap();
+                assert!(xml.contains(r#"Read <a href="guide">the guide</a>"#));
+                assert!(xml.contains(r#"<a href="guide">The guide</a> is available."#));
+            }
+            let saved = Document::from_bytes(doc.format, bytes).unwrap();
+            assert_eq!(saved.blocks[0].text, "Read the guide");
+            assert_eq!(saved.blocks[1].text, "The guide is available.");
+        }
+    }
+
+    #[test]
+    fn epub_replaces_coalesced_cdata_once_and_preserves_literal_addresses() {
+        let input = r#"<html><body><p>One <![CDATA[& two]]> more.</p><p>See <a href="https://example.org">https://example.org</a> now.</p></body></html>"#;
+        let doc = Document::from_bytes(Format::Epub, ebook(input)).unwrap();
+        let results = translate(
+            &doc,
+            &[
+                ("One & two more.", "壹 & 贰。"),
+                ("See", "查看"),
+                ("now.", "即可。"),
+            ],
+        );
+        let output =
+            read_package_entry(&doc.render_translations(&results).unwrap(), "chapter.xhtml")
+                .unwrap();
+        assert_eq!(
+            output,
+            input
+                .replace("One <![CDATA[& two]]> more.", "壹 &amp; 贰。")
+                .replace("See", "查看")
+                .replace("now.", "即可。")
+        );
+    }
+
+    #[test]
+    fn saving_mixed_line_endings_preserves_bom_and_unedited_markdown() {
+        let input = "\u{feff}# Title\r\n\r\n> Hello\r\n> World\n> Again\r\n";
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        assert_eq!(doc.render(&[]).unwrap(), input.as_bytes());
+        let results = translate(
+            &doc,
+            &[
+                ("Title", "标题"),
+                ("Hello", "你好"),
+                ("World", "世界"),
+                ("Again", "再见"),
+            ],
+        );
+        assert_eq!(
+            doc.render_translations(&results).unwrap(),
+            "\u{feff}# 标题\r\n\r\n> 你好\r\n> 世界\n> 再见\r\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn overly_nested_xml_returns_a_recoverable_error() {
+        let input = format!(
+            "<html><body>{}<p>Hello</p>{}</body></html>",
+            "<div>".repeat(128),
+            "</div>".repeat(128)
+        );
+        let error = Document::from_bytes(Format::Epub, ebook(&input))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("嵌套过深"));
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_formatting_preserves_readable_links() {
+        let xml =
+            r#"<html><body><p>Read <a href="book">guide</a> today.</p><p>Next.</p></body></html>"#;
+        let bytes = ebook(xml);
+        let doc = Document::from_bytes(Format::Epub, bytes.clone()).unwrap();
+        let mut results = doc.translations();
+        assert!(!results.push(&doc, 0, "guide and guide".into()));
+        assert!(!results.push(&doc, 0, "Voir".into()));
+        assert!(!results.push(&doc, 0, "guide".into()));
+        assert_eq!(results.get(0), None);
+        assert_eq!(doc.render_translations(&results).unwrap(), bytes);
+        assert!(results.push(&doc, 0, "aujourd’hui.".into()));
+        assert!(!results.push(&doc, 0, "late answer".into()));
+        let copy = doc.render_translations(&results).unwrap();
+        assert_eq!(
+            read_package_entry(&copy, "chapter.xhtml").unwrap(),
+            xml.replace("Read ", "Voir ")
+                .replace(" today.", " aujourd’hui.")
+        );
+    }
+
+    #[test]
+    fn docx_tabs_breaks_tracked_changes_and_styles_stay_in_place() {
+        let xml = r#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Enter</w:t><w:tab/><w:t>date</w:t><w:br/></w:r><w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">Name </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>required</w:t></w:r><w:del><w:r><w:t>private</w:t></w:r></w:del><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p></w:body></w:document>"#;
+        let doc = word_document(xml);
+        assert_eq!(doc.blocks[0].text, "Enter\tdate\nName required");
+        let results = translate(
+            &doc,
+            &[
+                ("Enter", "输入"),
+                ("date", "日期"),
+                ("Name", "姓名"),
+                ("required", "必填 <&>\u{0}\u{ffff}"),
+            ],
+        );
+        let copy = word_xml(&doc.render_translations(&results).unwrap());
+        assert_eq!(
+            copy,
+            xml.replace("Enter", "输入")
+                .replace("date", "日期")
+                .replace("Name", "姓名")
+                .replace("required", "必填 &lt;&amp;&gt;")
+        );
+        Xml::parse(&copy).unwrap();
+    }
+
+    #[test]
+    fn nested_epub_blocks_skip_code_scripts_and_protected_text() {
+        let xml = r#"<html><head><title>Book</title></head><body><blockquote><p>Read <code>api_key</code> first.</p><p><em>Bold</em><br/>Then <span translate="no">RiboTran</span>.</p></blockquote><script>let s = "hello"</script><p hidden="hidden">secret</p><p title="&hellip;">The end</p></body></html>"#;
+        let doc = Document::from_bytes(Format::Epub, ebook(xml)).unwrap();
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[1].text, "Bold\nThen RiboTran.");
+        let results = translate(
+            &doc,
+            &[
+                ("Read", "Lire"),
+                ("first.", "d’abord."),
+                ("Bold", "Gras"),
+                ("Then", "Puis"),
+                ("The end", "Fin & suite"),
+            ],
+        );
+        let copy = read_package_entry(&doc.render_translations(&results).unwrap(), "chapter.xhtml")
+            .unwrap();
+        assert_eq!(
+            copy,
+            xml.replace("Read", "Lire")
+                .replace("first.", "d’abord.")
+                .replace("Bold", "Gras")
+                .replace("Then", "Puis")
+                .replace("The end", "Fin &amp; suite")
+        );
+    }
+
+    #[test]
+    fn markdown_keeps_link_targets_verbatim_code_references_and_table_syntax() {
+        let input = concat!(
+            "# [Read **carefully**](https://example.org/a_(b)?x=1&y=2 \"Title\") ###\r\n\r\n",
+            "- [x] Use ``x = `a` `` and <code>api_key</code>.\r\n\r\n",
+            "[See][ref] or <https://example.org>\r\n\r\n[ref]: https://example.org/private\r\n\r\n",
+            "| Word |\r\n| --- |\r\n| Value |\r\n\r\n    let a = 1;\r\n",
+        );
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        let results = translate(
+            &doc,
+            &[
+                ("Read", "阅读"),
+                ("carefully", "仔细"),
+                ("Use", "使用"),
+                ("and", "和"),
+                ("See", "参阅"),
+                ("or", "或"),
+                ("Word", "单词"),
+                ("Value", "值|示例"),
+            ],
+        );
+        let output = String::from_utf8(doc.render_translations(&results).unwrap()).unwrap();
+        assert_eq!(
+            output,
+            input
+                .replace("Read", "阅读")
+                .replace("carefully", "仔细")
+                .replace("Use", "使用")
+                .replace(" and ", " 和 ")
+                .replace("See", "参阅")
+                .replace(" or ", " 或 ")
+                .replace("Word", "单词")
+                .replace("Value", "值\\|示例")
+        );
+    }
+
+    #[test]
+    fn markdown_numeric_prose_stays_out_of_ordered_lists() {
+        let input = "Step one\n\nStep two\n\nValue";
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        let results = translate(
+            &doc,
+            &[
+                ("Step one", "1. Open"),
+                ("Step two", "2) Close"),
+                ("Value", "2.5 seconds"),
+            ],
+        );
+        assert_eq!(
+            doc.render_translations(&results).unwrap(),
+            b"1\\. Open\n\n2\\) Close\n\n2.5 seconds"
+        );
+    }
+
+    #[test]
+    fn vtt_keeps_cr_only_lines_and_cue_settings() {
+        let input = "WEBVTT\r\rid\r00:01.000 --> 00:02.000 align:start\rHello\rWorld\r";
+        let doc = Document::from_bytes(Format::Vtt, input.as_bytes().to_vec()).unwrap();
+        assert_eq!(doc.cue_timing(0), Some(("00:01.000", "00:02.000")));
+        let results = translate(&doc, &[("Hello", "你好"), ("World", "世界")]);
+        assert_eq!(
+            String::from_utf8(doc.render_translations(&results).unwrap()).unwrap(),
+            input.replace("Hello", "你好").replace("World", "世界")
+        );
+    }
+
+    #[test]
+    fn subtitle_frames_keep_timestamps_voice_tags_and_original_line_endings() {
+        for (format, header) in [
+            (Format::Srt, "1\r\n00:00:01,000 --> 00:00:02,000\r\n"),
+            (
+                Format::Vtt,
+                "WEBVTT\r\n\r\nid\r\n00:01.000 --> 00:02.000 align:start\r\n",
+            ),
+        ] {
+            let text = format!("{header}<v Alice><i>Hello</i>\r\n{{\\an8}}World<00:01.500>!\r\n");
+            let doc = Document::from_bytes(format, text.as_bytes().to_vec()).unwrap();
+            let results = translate(
+                &doc,
+                &[("Hello", "你好 <小明>"), ("World", "世界\n\n& 大家")],
+            );
+            let output = String::from_utf8(doc.render_translations(&results).unwrap()).unwrap();
+            assert_eq!(
+                output,
+                text.replace("Hello", "你好 &lt;小明&gt;")
+                    .replace("World", "世界 &amp; 大家")
+            );
+            assert_eq!(doc.blocks.len(), 1);
+        }
+    }
+
     fn uploaded_docx(extra: &str) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default();
@@ -1246,9 +1421,54 @@ mod tests {
 
     #[test]
     fn blank_lines_separate_text_paragraphs() {
-        let blocks = paragraphs("first\nline\n\nsecond\r\n\r\n\r\nthird");
-        let texts: Vec<&str> = blocks.iter().map(|block| block.text.as_str()).collect();
+        let doc = Document::from_bytes(
+            Format::Text,
+            b"first\nline\n\nsecond\r\n\r\n\r\nthird".to_vec(),
+        )
+        .unwrap();
+        let texts: Vec<_> = doc.translation_segments().map(|(_, text)| text).collect();
         assert_eq!(texts, vec!["first\nline", "second", "third"]);
+    }
+
+    #[test]
+    fn text_file_preserves_layout_for_partial_and_full_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("outline.txt");
+        let copy = dir.path().join("copy.txt");
+        let input = "\u{feff}\r\n  First  \r\n\tsecond line\t\r\n \t\r\n\r\n   Last   ";
+        std::fs::write(&source, input).unwrap();
+        let doc = Document::open(&source).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.render(&[]).unwrap(), input.as_bytes());
+        doc.save(&[Some("首先\n第二行".into())], &copy).unwrap();
+        let partial = input
+            .replace("First", "首先")
+            .replace("second line", "第二行");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), partial);
+        doc.save(&[Some("首先\n第二行".into()), Some("末尾".into())], &copy)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(copy).unwrap(),
+            partial.replace("Last", "末尾")
+        );
+        assert_eq!(std::fs::read_to_string(source).unwrap(), input);
+    }
+
+    #[test]
+    fn long_text_split_keeps_each_original_line_separator() {
+        let first = "一段文字".repeat(800);
+        let raw = format!("\t{first} \r\n  Keep this line.\n\tFinish.\r\n");
+        let doc = Document::from_bytes(Format::Text, raw.as_bytes().to_owned()).unwrap();
+        assert_eq!(doc.blocks.len(), 3);
+        let output = doc
+            .render(&[Some("Start".into()), None, Some("结束。".into())])
+            .unwrap();
+        assert_eq!(
+            output,
+            "\tStart \r\n  Keep this line.\n\t结束。\r\n".as_bytes()
+        );
+        let simple = Document::from_bytes(Format::Text, b"Hello".to_vec()).unwrap();
+        assert_eq!(simple.render(&[Some("Hi".into())]).unwrap(), b"Hi\n");
     }
 
     #[test]
@@ -1275,7 +1495,9 @@ mod tests {
 
     #[test]
     fn markdown_keeps_fences_out_of_translation() {
-        let (blocks, _) = markdown_blocks("# Title\n\nHello\n\n```\nlet a = 1;\n```\n\nEnd");
+        let blocks = markup::markdown("# Title\n\nHello\n\n```\nlet a = 1;\n```\n\nEnd")
+            .unwrap()
+            .blocks;
         assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[0].kind, BlockKind::Heading(1));
         assert_eq!(blocks[2].kind, BlockKind::Code);
@@ -1291,7 +1513,9 @@ mod tests {
                 &marker[..3]
             );
             let bytes = format!("\u{feff}{code}\n\nEnd");
-            let (blocks, _) = markdown_blocks(&decode_text(bytes.as_bytes()));
+            let blocks = markup::markdown(&decode_text(bytes.as_bytes()))
+                .unwrap()
+                .blocks;
             assert_eq!(blocks.len(), 2);
             assert_eq!(blocks[0].kind, BlockKind::Code);
             assert_eq!(blocks[0].text, code);
@@ -1398,7 +1622,7 @@ mod tests {
                 <w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p>
               </w:body>
             </w:document>"#;
-        let blocks = docx_blocks(xml).unwrap();
+        let blocks = word_document(xml).blocks;
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].kind, BlockKind::Heading(1));
         assert_eq!(blocks[1].text, "Hello world");
@@ -1407,7 +1631,11 @@ mod tests {
     #[test]
     fn a_docx_paragraph_keeps_its_runs_and_takes_the_translation_once() {
         let xml = r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Hello </w:t></w:r><w:r><w:t>world</w:t></w:r></w:p></w:body></w:document>"#;
-        let rewritten = rewrite_docx(xml, &[Some("你好世界".to_string())]).unwrap();
+        let rewritten = word_xml(
+            &word_document(xml)
+                .render(&[Some("你好世界".to_string())])
+                .unwrap(),
+        );
         assert!(rewritten.contains("<w:t>你好世界</w:t>"));
         assert_eq!(rewritten.matches("<w:r>").count(), 2);
     }
@@ -1419,10 +1647,14 @@ mod tests {
             <w:p><w:r><w:instrText> REF bookmark </w:instrText></w:r><w:r><w:t>Hello</w:t></w:r></w:p>
             <w:p><w:r><w:t>World</w:t></w:r></w:p>
         </w:body></w:document>"#;
-        let blocks = docx_blocks(xml).unwrap();
+        let blocks = word_document(xml).blocks;
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Hello");
-        let saved = rewrite_docx(xml, &[Some("你好 & 欢迎".into()), None]).unwrap();
+        let saved = word_xml(
+            &word_document(xml)
+                .render(&[Some("你好 & 欢迎".into()), None])
+                .unwrap(),
+        );
         assert_eq!(saved, xml.replace("Hello", "你好 &amp; 欢迎"));
     }
 

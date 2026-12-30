@@ -1,4 +1,5 @@
 //! A desk-side editor scoped to one translation. Local inference never fails over to a network.
+use super::layout::{estimate_height, text_advance};
 use super::*;
 use crate::state::ResultPhase;
 use crate::theme as ui;
@@ -19,6 +20,7 @@ enum Event {
     Done(Result<String, String>),
 }
 struct Draft {
+    route: Option<String>,
     label: String,
     text: String,
     reply: bool,
@@ -30,6 +32,7 @@ pub(super) struct Session {
     record: Option<u64>,
     drafts: Vec<Draft>,
     pub alternative: Option<String>,
+    alternative_route: Option<String>,
     pub index: usize,
     pub note: Option<(String, String)>,
     pub preview: String,
@@ -69,7 +72,15 @@ impl Session {
             self.drafts.len()
         )
     }
+    pub(super) fn route(&self) -> Option<&str> {
+        self.drafts.get(self.index)?.route.as_deref()
+    }
+
     fn push(&mut self, label: &str, text: String, reply: bool) {
+        self.push_from(label, text, reply, None);
+    }
+
+    fn push_from(&mut self, label: &str, text: String, reply: bool, route: Option<String>) {
         if let Some(pos) = self
             .drafts
             .iter()
@@ -83,6 +94,7 @@ impl Session {
         }
         self.index = self.drafts.len();
         self.drafts.push(Draft {
+            route,
             label: label.into(),
             text,
             reply,
@@ -168,6 +180,10 @@ impl PanelView {
             let source = self.editor.read(cx).text();
             let state = self.model.read(cx);
             if state.active_action == TRANSLATE_ID
+                && state
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.terms.plan().is_none() && !r.dictionary)
                 && source.chars().count() <= 1000
                 && !language::matches_my_language(
                     source,
@@ -206,9 +222,15 @@ impl PanelView {
         text: &str,
         reply: bool,
         submitted: &str,
+        route: &str,
         cx: &mut Context<Self>,
     ) {
-        self.ai.push(task.label(), text.trim().into(), reply);
+        self.ai.push_from(
+            task.label(),
+            text.trim().into(),
+            reply,
+            Some(route.to_owned()),
+        );
         self.switch_draft(self.ai.index, cx);
         if matches!(task, Task::Custom | Task::Reply)
             && self.instruction.read(cx).text().trim() == submitted
@@ -258,7 +280,7 @@ impl PanelView {
         );
         if let Some(english) = query.preset() {
             self.ai.stop();
-            self.accept_draft(task, english, true, &submitted, cx);
+            self.accept_draft(task, english, true, &submitted, "本机 · 快捷回复", cx);
             cx.notify();
             return;
         }
@@ -267,6 +289,7 @@ impl PanelView {
             self.model.update(cx, |s, cx| s.open_writing_settings(cx));
             return;
         };
+        let route = crate::state::privacy::writing_label(&state.settings, Some(engine));
         let local = engine != WritingService::Model;
         let offer_translation = local
             && selection.is_empty()
@@ -327,6 +350,7 @@ impl PanelView {
                                         local,
                                         offer_translation,
                                     );
+                                    view.ai.alternative_route = Some(route.clone());
                                     view.ai.alternative = reading.alternative;
                                     view.ai.note = reading.note;
                                     view.editor.update(cx, |e, cx| {
@@ -339,7 +363,9 @@ impl PanelView {
                                         )
                                     });
                                 }
-                                Ok(text) => view.accept_draft(task, &text, reply, &submitted, cx),
+                                Ok(text) => {
+                                    view.accept_draft(task, &text, reply, &submitted, &route, cx)
+                                }
                                 Err(message) => view.ai.error = Some(message),
                             }
                         }
@@ -739,16 +765,29 @@ impl PanelView {
                                 .hover(|style| style.bg(t.surface_dim))
                                 .tooltip(tooltip("收起解读"))
                                 .child(glyph("icons/chevron-up.svg", 15., t.text_secondary))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai.collapsed = true;
-                                    this.editor.update(cx, |e, cx| e.highlight(None, cx));
-                                    cx.notify();
-                                })),
+                                .tab_index(0)
+                                .focus(|style| style.border_2().border_color(t.accent))
+                                .map(|el| {
+                                    accessible::button(
+                                        el,
+                                        "收起解读",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.ai.collapsed = true;
+                                            this.editor.update(cx, |e, cx| e.highlight(None, cx));
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
                         ),
                 )
                 .when(
                     show_explanation(meaning, self.alternative().as_deref()),
-                    |el| el.child(meaning.to_owned()),
+                    |el| {
+                        el.child(accessible::description(
+                            div().relative().child(meaning.to_owned()),
+                            format!("{phrase}，{meaning}"),
+                        ))
+                    },
                 )
                 .when_some(self.alternative(), |el, text| {
                     el.child(
@@ -789,11 +828,24 @@ impl PanelView {
                                     .items_center()
                                     .child(glyph("icons/check.svg", 15., t.accent_text)),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                window.focus(&this.focus_handle);
-                                this.ai.push("自然译法", text.clone(), false);
-                                this.switch_draft(this.ai.index, cx);
-                            })),
+                            .tab_index(0)
+                            .focus(|style| style.border_2().border_color(t.accent))
+                            .map(|el| {
+                                accessible::button(
+                                    el,
+                                    format!("采用自然译法，{text}"),
+                                    cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.ai.push_from(
+                                            "自然译法",
+                                            text.clone(),
+                                            false,
+                                            this.ai.alternative_route.clone(),
+                                        );
+                                        this.switch_draft(this.ai.index, cx);
+                                    }),
+                                )
+                            }),
                     )
                 });
         }
@@ -936,11 +988,12 @@ impl PanelView {
                                                     "icons/reader.svg",
                                                     format!("{label}  {PRIMARY_MOD}E"),
                                                 ),
-                                                Task::Reply => TextButton::icon_only(
-                                                    task.label(),
-                                                    "icons/reply.svg",
-                                                    "帮我回",
-                                                ),
+                                                Task::Reply => {
+                                                    TextButton::new(task.label(), "帮我回")
+                                                        .accessible_label(format!(
+                                                            "帮我回  {PRIMARY_MOD}R"
+                                                        ))
+                                                }
                                                 _ => TextButton::new(task.label(), label),
                                             };
                                             button
@@ -984,9 +1037,19 @@ impl PanelView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.surface_dim))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.model.update(cx, |s, cx| s.open_writing_settings(cx));
-                                    }))
+                                    .tab_index(0)
+                                    .focus(|style| style.border_2().border_color(t.accent))
+                                    .map(|el| {
+                                        accessible::button(
+                                            el,
+                                            format!("选择写作模型，{engine}"),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.model.update(cx, |s, cx| {
+                                                    s.open_writing_settings(cx)
+                                                });
+                                            }),
+                                        )
+                                    })
                                     .child(engine),
                             )
                         }),
@@ -1069,9 +1132,17 @@ impl PanelView {
                                 .cursor_pointer()
                                 .hover(|el| el.opacity(0.88))
                                 .active(|el| el.opacity(ui::PRESS))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send_instruction(window, cx)
-                                }))
+                                .tab_index(0)
+                                .focus(|style| style.border_2().border_color(t.accent))
+                                .map(|el| {
+                                    accessible::button(
+                                        el,
+                                        "生成草稿",
+                                        cx.listener(|this, _, window, cx| {
+                                            this.send_instruction(window, cx)
+                                        }),
+                                    )
+                                })
                                 .child(
                                     gpui::svg()
                                         .path("icons/arrow-up.svg")
@@ -1203,6 +1274,24 @@ mod tests {
         assert_eq!(split_note("fake\n解释", "原文", "").0, "");
         assert_eq!(split_note("解释", "原文", "原文").1, "解释");
     }
+    #[test]
+    fn drafts_keep_their_actual_destination_after_switching_engines() {
+        let mut s = Session::default();
+        s.push("初译", "你好".into(), false);
+        s.push_from("回复", "Sure".into(), true, Some("本机 · 快捷回复".into()));
+        s.push_from(
+            "正式",
+            "Certainly.".into(),
+            true,
+            Some("自选 · example.org".into()),
+        );
+        assert_eq!(s.route(), Some("自选 · example.org"));
+        s.index = 1;
+        assert_eq!(s.route(), Some("本机 · 快捷回复"));
+        s.index = 0;
+        assert_eq!(s.route(), None);
+    }
+
     #[test]
     fn retains_original_and_deduplicates_revisions() {
         let mut s = Session::default();

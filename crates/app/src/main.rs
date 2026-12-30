@@ -6,6 +6,7 @@ mod cli;
 mod components;
 mod document_view;
 mod glass;
+mod glossary;
 mod gui;
 mod layer;
 mod local_ai;

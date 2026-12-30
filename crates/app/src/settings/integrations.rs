@@ -160,6 +160,11 @@ impl SettingsView {
     }
 
     pub(super) fn toggle_http_collection(&mut self, cx: &mut Context<Self>) {
+        if self.model.read(cx).settings.local_only {
+            self.fail("仅限本机处理，HTTP 生词本写入已关闭。");
+            cx.notify();
+            return;
+        }
         let saved = self.model.update(cx, |state, cx| {
             let mut next = state.settings.clone();
             next.http_collection = !next.http_collection;
@@ -301,7 +306,7 @@ impl SettingsView {
                     Client::Claude => "已安装 · 在新对话中输入 /ribotran",
                 },
             ),
-            SkillStatus::Moved => ("更新路径", "技能指向另一份 RiboTran"),
+            SkillStatus::Moved => ("更新技能", "技能内容或程序路径可更新"),
             SkillStatus::Conflict => ("复制路径", "已保留同名文件或链接目录"),
             SkillStatus::Unavailable => ("重新检查", "无法读取个人技能目录"),
         };
@@ -352,7 +357,7 @@ impl SettingsView {
                             _ => match client.apply(status) {
                                 Ok(()) => this.say(match status {
                                     SkillStatus::Installed => "已移除技能",
-                                    SkillStatus::Moved => "已更新技能路径",
+                                    SkillStatus::Moved => "已更新技能",
                                     _ => "已安装，打开新对话即可用",
                                 }),
                                 Err(error) => this.fail(error),
@@ -432,7 +437,8 @@ impl SettingsView {
                             .keyboard()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.recognition_open = def.kind == ServiceKind::Recognize;
+                                    this.translation_section =
+                                        TranslationSection::for_service(def.kind);
                                     this.select_tab(
                                         if def.kind == ServiceKind::Tts {
                                             SettingsTab::Speech

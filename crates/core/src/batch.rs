@@ -65,6 +65,14 @@ pub fn translate(
     if request.cancel.load(Ordering::Relaxed) {
         return Err(BatchError::Cancelled);
     }
+    if !request
+        .settings
+        .permits_service(ServiceKind::Translate, &request.settings.translate_service)
+    {
+        return Err(BatchError::Message(
+            "仅限本机处理，请选择本机翻译服务。".into(),
+        ));
+    }
     if request.settings.translate_service == MODEL_SERVICE {
         return translate_with_model(texts, request, on_batch);
     }
@@ -274,12 +282,12 @@ fn translate_with_service(
                 return Ok(vec![text.clone()]);
             }
             let translate_one = || {
-                let detected = language::detect_lang(text);
+                let detected = language::detect_lang(&crate::glossary::language_sample(text));
                 if detected == Some(target) {
                     return Ok(text.clone());
                 }
                 let source = detected.unwrap_or(Lang::Auto);
-                let result = translate::translate_with_prompt(
+                let result = translate::translate_with_cancel(
                     definition,
                     &entry,
                     request.secrets,
@@ -287,6 +295,7 @@ fn translate_with_service(
                     source,
                     target,
                     request.settings.custom_translation_prompt(),
+                    request.cancel,
                 )
                 .map_err(|error| BatchError::Message(error.explanation()))?;
                 if result.text.trim().is_empty() {

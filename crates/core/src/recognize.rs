@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,8 +17,8 @@ use crate::config::SYSTEM_OCR;
 use crate::language::Lang;
 use crate::service::{ServiceDefinition, ServiceEntry};
 use crate::translate::{
-    HttpRequest, NoSecrets, SecretSource, ServiceError, hmac_sha256, percent_encode, random_id,
-    send_json, tencent_request, volcengine_signed,
+    HttpRequest, JsonRequests, NoSecrets, SecretSource, ServiceError, check_active, hmac_sha256,
+    percent_encode, random_id, tencent_request, volcengine_signed,
 };
 
 /// Upper bound for base64-decoded image payloads accepted by OCR/QR endpoints.
@@ -98,26 +99,57 @@ pub fn recognize(
     secrets: &dyn SecretSource,
     image: &[u8],
     language: Lang,
-    _target: Lang,
+    target: Lang,
 ) -> Result<Option<RecognizeResult>, ServiceError> {
+    recognize_with_cancel(
+        definition,
+        entry,
+        secrets,
+        image,
+        language,
+        target,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn recognize_with_cancel(
+    definition: &'static ServiceDefinition,
+    entry: &ServiceEntry,
+    secrets: &dyn SecretSource,
+    image: &[u8],
+    language: Lang,
+    _target: Lang,
+    cancel: &AtomicBool,
+) -> Result<Option<RecognizeResult>, ServiceError> {
+    check_active(cancel)?;
+    let requests = JsonRequests::new(cancel);
     match definition.id {
         "system" => Ok(None),
         "qrcode" => qrcode(image).map(Some),
-        "rapid" => {
-            crate::rapid::recognize(image).map(|text| Some(RecognizeResult { text, source: None }))
-        }
-        "glm-ocr" => crate::local::ocr(definition, entry, image)
+        "rapid" => crate::rapid::recognize_with_cancel(image, cancel)
             .map(|text| Some(RecognizeResult { text, source: None })),
-        "baidu" => baidu(entry, definition, secrets, image, language, false).map(Some),
-        "baidu_accurate" => baidu(entry, definition, secrets, image, language, true).map(Some),
-        "tencent" => tencent(entry, definition, secrets, image, language, false).map(Some),
-        "tencent_accurate" => tencent(entry, definition, secrets, image, language, true).map(Some),
-        "volcengine" => volcengine(entry, definition, secrets, image).map(Some),
-        "xfyun" => xfyun(entry, definition, secrets, image).map(Some),
-        "simple_latex" => simple_latex(entry, definition, secrets, image).map(Some),
-        "ocrspace" => ocrspace(entry, definition, secrets, image).map(Some),
-        "baidu_img" => baidu_image(entry, definition, secrets, image).map(Some),
-        "tencent_img" => tencent_image(entry, definition, secrets, image).map(Some),
+        "glm-ocr" => crate::local::ocr(definition, entry, image, cancel)
+            .map(|text| Some(RecognizeResult { text, source: None })),
+        "baidu" => baidu(
+            entry, definition, secrets, image, language, false, &requests,
+        )
+        .map(Some),
+        "baidu_accurate" => {
+            baidu(entry, definition, secrets, image, language, true, &requests).map(Some)
+        }
+        "tencent" => tencent(
+            entry, definition, secrets, image, language, false, &requests,
+        )
+        .map(Some),
+        "tencent_accurate" => {
+            tencent(entry, definition, secrets, image, language, true, &requests).map(Some)
+        }
+        "volcengine" => volcengine(entry, definition, secrets, image, &requests).map(Some),
+        "xfyun" => xfyun(entry, definition, secrets, image, &requests).map(Some),
+        "simple_latex" => simple_latex(entry, definition, secrets, image, &requests).map(Some),
+        "ocrspace" => ocrspace(entry, definition, secrets, image, &requests).map(Some),
+        "baidu_img" => baidu_image(entry, definition, secrets, image, &requests).map(Some),
+        "tencent_img" => tencent_image(entry, definition, secrets, image, &requests).map(Some),
         other => Err(ServiceError::Unsupported(format!(
             "没有实现服务「{other}」"
         ))),
@@ -200,6 +232,7 @@ fn baidu(
     image: &[u8],
     language: Lang,
     accurate: bool,
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let client_id = secret(secrets, entry, definition, "client_id");
     let client_secret = secret(secrets, entry, definition, "client_secret");
@@ -214,18 +247,19 @@ fn baidu(
         .append_pair("client_id", &client_id)
         .append_pair("client_secret", &client_secret)
         .finish();
-    let token = send_json(
-        &HttpRequest::post(format!(
-            "https://aip.baidubce.com/oauth/2.0/token?{token_url}"
-        ))
-        .header("Accept", "application/json")
-        .redact(&client_id)
-        .redact(&client_secret),
-    )?
-    .get("access_token")
-    .and_then(Value::as_str)
-    .map(str::to_string)
-    .ok_or_else(|| ServiceError::Provider("百度没有返回 access_token".to_string()))?;
+    let token = requests
+        .json(
+            &HttpRequest::post(format!(
+                "https://aip.baidubce.com/oauth/2.0/token?{token_url}"
+            ))
+            .header("Accept", "application/json")
+            .redact(&client_id)
+            .redact(&client_secret),
+        )?
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| ServiceError::Provider("百度没有返回 access_token".to_string()))?;
 
     let endpoint = if accurate {
         "https://aip.baidubce.com/rest/2.0/ocr/v1/accurate_basic"
@@ -237,7 +271,7 @@ fn baidu(
         .append_pair("language_type", baidu_language(language))
         .append_pair("detect_direction", "false")
         .finish();
-    let value = send_json(
+    let value = requests.json(
         &HttpRequest::post(format!(
             "{endpoint}?access_token={}",
             percent_encode(&token)
@@ -264,6 +298,7 @@ fn tencent(
     image: &[u8],
     language: Lang,
     accurate: bool,
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let secret_id = secret(secrets, entry, definition, "secret_id");
     let secret_key = secret(secrets, entry, definition, "secret_key");
@@ -284,6 +319,7 @@ fn tencent(
         "LanguageType": tencent_language(language),
     });
     let value = tencent_request(
+        requests,
         &secret_id,
         &secret_key,
         &region,
@@ -315,6 +351,7 @@ fn baidu_image(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let appid = secret(secrets, entry, definition, "appid");
     let key = secret(secrets, entry, definition, "secret");
@@ -344,7 +381,7 @@ fn baidu_image(
         ],
         ("image", "screenshot.png", image),
     );
-    let value = send_json(
+    let value = requests.json(
         &HttpRequest::post("https://fanyi-api.baidu.com/api/trans/sdk/picture")
             .redact(&appid)
             .redact(&key)
@@ -386,6 +423,7 @@ fn tencent_image(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let secret_id = secret(secrets, entry, definition, "secret_id");
     let secret_key = secret(secrets, entry, definition, "secret_key");
@@ -405,6 +443,7 @@ fn tencent_image(
         "ProjectId": 0,
     });
     let value = tencent_request(
+        requests,
         &secret_id,
         &secret_key,
         &region,
@@ -451,6 +490,7 @@ fn volcengine(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let access_key = secret(secrets, entry, definition, "appid");
     let secret_key = secret(secrets, entry, definition, "secret");
@@ -474,7 +514,7 @@ fn volcengine(
         "application/x-www-form-urlencoded",
         body.as_bytes(),
     );
-    let value = send_json(&request)?;
+    let value = requests.json(&request)?;
     let data = value
         .get("data")
         .ok_or_else(|| provider_error(&value, "火山 OCR 没有返回结果"))?;
@@ -503,6 +543,7 @@ fn xfyun(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let appid = secret(secrets, entry, definition, "appid");
     let api_key = secret(secrets, entry, definition, "apikey");
@@ -526,7 +567,7 @@ fn xfyun(
         },
         "payload": { "sf8e6aca1_data_1": { "image": BASE64.encode(image) } },
     });
-    let value = send_json(
+    let value = requests.json(
         &HttpRequest::post(xfyun_url(&api_key, &api_secret))
             .redact(&api_key)
             .redact(&api_secret)
@@ -679,13 +720,14 @@ fn simple_latex(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let token = secret(secrets, entry, definition, "token");
     if token.is_empty() {
         return Err(missing("Token"));
     }
     let (content_type, body) = multipart_png("file", "screenshot.png", image);
-    let value = send_json(
+    let value = requests.json(
         &HttpRequest::post("https://server.simpletex.cn/api/latex_ocr/v2")
             .header("token", token)
             .raw(&content_type, body),
@@ -708,6 +750,7 @@ fn ocrspace(
     definition: &'static ServiceDefinition,
     secrets: &dyn SecretSource,
     image: &[u8],
+    requests: &JsonRequests<'_>,
 ) -> Result<RecognizeResult, ServiceError> {
     let api_key = {
         let value = secret(secrets, entry, definition, "api_key");
@@ -727,7 +770,7 @@ fn ocrspace(
         .append_pair("language", &language)
         .append_pair("isOverlayRequired", "false")
         .finish();
-    let value = send_json(
+    let value = requests.json(
         &HttpRequest::post("https://api.ocr.space/parse/image")
             .redact(&api_key)
             .raw("application/x-www-form-urlencoded", body.into_bytes()),
@@ -847,6 +890,59 @@ mod tests {
 
     fn definition_for(id: &str) -> &'static ServiceDefinition {
         definition(ServiceKind::Recognize, id).expect("a known service")
+    }
+
+    #[test]
+    fn cancellation_after_baidu_authorization_prevents_screenshot_upload() {
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering;
+        for accurate in [false, true] {
+            let service = definition_for(if accurate { "baidu_accurate" } else { "baidu" });
+            let mut entry = ServiceEntry::new(service.kind, service.id);
+            entry.options.insert("client_id".into(), "test".into());
+            entry.options.insert("client_secret".into(), "test".into());
+            let calls = Cell::new(0);
+            let cancel = AtomicBool::new(false);
+            let requests = JsonRequests {
+                cancel: &cancel,
+                send: &|request| {
+                    calls.set(calls.get() + 1);
+                    assert!(request.url.contains("/oauth/2.0/token"));
+                    assert!(request.body.is_none());
+                    cancel.store(true, Ordering::Release);
+                    Ok(json!({"access_token":"example"}))
+                },
+            };
+            let error = baidu(
+                &entry,
+                service,
+                &NoSecrets,
+                b"private screenshot",
+                Lang::En,
+                accurate,
+                &requests,
+            )
+            .unwrap_err();
+            assert!(error.explanation().contains("已停止"));
+            assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_prevents_handoff_to_platform_ocr() {
+        let service = definition_for("system");
+        let entry = ServiceEntry::new(service.kind, service.id);
+        let error = recognize_with_cancel(
+            service,
+            &entry,
+            &NoSecrets,
+            b"png",
+            Lang::En,
+            Lang::ZhCn,
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
+        assert!(error.explanation().contains("已停止"));
     }
 
     #[test]

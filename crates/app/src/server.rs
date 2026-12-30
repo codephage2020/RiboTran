@@ -25,10 +25,51 @@ const MAX_HEADER: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TEST_REPLY: usize = 512 * 1024;
+const PANEL_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A queued panel request retains only the listener's cancellation flag.
+/// The main thread checks it before handing text to the current settings.
+pub struct PanelInput {
+    text: String,
+    cancelled: Arc<AtomicBool>,
+    expires: Instant,
+    reply: std::sync::mpsc::SyncSender<Result<(), &'static str>>,
+}
+
+impl PanelInput {
+    fn new(
+        text: String,
+        policy: &ServerPolicy,
+    ) -> (Self, std::sync::mpsc::Receiver<Result<(), &'static str>>) {
+        let (reply, receiver) = std::sync::mpsc::sync_channel(1);
+        (
+            Self {
+                text,
+                cancelled: crate::api::request_cancel(policy.credentials()),
+                expires: Instant::now() + PANEL_ACCEPT_TIMEOUT,
+                reply,
+            },
+            receiver,
+        )
+    }
+
+    pub fn dispatch(self, submit: impl FnOnce(String) -> bool) {
+        let status = if self.cancelled.load(Ordering::Acquire) {
+            Err("开放服务设置已更改，请重试。")
+        } else if Instant::now() >= self.expires {
+            Err("浮窗请求已超时，请重试。")
+        } else if submit(self.text) {
+            Ok(())
+        } else {
+            Err("浮窗正忙，请稍后重试。")
+        };
+        let _ = self.reply.try_send(status);
+    }
+}
 
 /// A request for the interface to do something only the running app can do: show the panel.
 pub enum UiRequest {
-    Translate(String),
+    Translate(PanelInput),
     #[cfg(target_os = "macos")]
     Card {
         args: Value,
@@ -72,7 +113,7 @@ impl ServerPolicy {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         Self {
-            lan: settings.server_lan,
+            lan: settings.server_lan && !settings.local_only,
             auth_required: settings.server_auth_required,
             token,
             allowed_origins: settings.server_allowed_origins.clone(),
@@ -122,6 +163,13 @@ impl ServerHandle {
 
     pub fn update_policy(&self, policy: ServerPolicy) {
         if let Ok(mut guard) = self.policy.write() {
+            if let Some(previous) = guard.credentials()
+                && !policy
+                    .credentials()
+                    .is_some_and(|new| std::ptr::eq(new, previous))
+            {
+                previous.revoke();
+            }
             *guard = Arc::new(policy);
         }
     }
@@ -130,6 +178,11 @@ impl ServerHandle {
 impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(policy) = self.policy.read()
+            && let Some(current) = policy.credentials()
+        {
+            current.revoke();
+        }
         // Connect to loopback even when bound to 0.0.0.0 so both macOS and Windows wake accept().
         let wake = SocketAddr::from((Ipv4Addr::LOCALHOST, self.local.port()));
         let wake_outcome = TcpStream::connect_timeout(&wake, Duration::from_millis(50));
@@ -449,7 +502,11 @@ fn handle_connection(
             let (status, body) = match (stream.local_addr(), Store::new().load()) {
                 (Ok(local), Ok(settings)) => (
                     200,
-                    discovery::openapi(local, policy.auth_required, settings.http_collection),
+                    discovery::openapi(
+                        local,
+                        policy.auth_required,
+                        settings.http_collection && !settings.local_only,
+                    ),
                 ),
                 _ => (
                     503,
@@ -460,7 +517,21 @@ fn handle_connection(
             return;
         }
     }
-    match route(&request, &policy) {
+    let result = route(&request, &policy);
+    if stop.load(Ordering::Acquire)
+        || policy
+            .credentials()
+            .is_some_and(|c| c.ensure_current().is_err())
+    {
+        write_response(
+            &mut stream,
+            503,
+            &json!({"code":503, "message":"开放服务设置已更改，请重试。"}),
+            None,
+        );
+        return;
+    }
+    match result {
         Ok(Output::Data(data)) => {
             write_response(&mut stream, 200, &ok(data), request.cors_origin.as_deref())
         }
@@ -964,6 +1035,7 @@ fn route(request: &Request, policy: &ServerPolicy) -> Result<Output, (u16, Strin
             Ok(Output::Data(json!({
                 "server_port": settings.server_port,
                 "server_enabled": settings.server_enabled,
+                "local_only": settings.local_only,
                 "server_lan": settings.server_lan,
                 "server_auth_required": settings.server_auth_required,
                 "translate_service": settings.translate_service,
@@ -1024,7 +1096,12 @@ fn route(request: &Request, policy: &ServerPolicy) -> Result<Output, (u16, Strin
                     "面板使用应用设置。指定服务或仅限本机处理时请使用 /translate。".into(),
                 ));
             }
-            if send_to_ui(UiRequest::Translate(text)) {
+            let (input, accepted) = PanelInput::new(text, policy);
+            if send_to_ui(UiRequest::Translate(input)) {
+                accepted
+                    .recv_timeout(PANEL_ACCEPT_TIMEOUT)
+                    .map_err(|_| (503, "浮窗暂不可用，请稍后重试。".to_string()))?
+                    .map_err(|message| (503, message.to_string()))?;
                 Ok(Output::Data(json!("ok")))
             } else {
                 Tool::Translate
@@ -1088,7 +1165,7 @@ fn route(request: &Request, policy: &ServerPolicy) -> Result<Output, (u16, Strin
                 }
                 fields.remove("screenshot");
                 return tool
-                    .call_with_image(args, &|| {
+                    .call_with_image(args, policy.credentials(), &|| {
                         let path = crate::platform::capture::capture_interactively()
                             .map_err(|error| error.to_string())?;
                         let image = std::fs::read(&path);
@@ -1682,6 +1759,60 @@ mod tests {
         assert!(spec.contains(&format!("http://{}/v1", server.local)));
         let headers = BTreeMap::from([("authorization".to_string(), "Bearer测试".into())]);
         assert_eq!(extract_token(&headers), None);
+    }
+
+    #[test]
+    fn panel_confirms_acceptance_and_rejects_expired_or_busy_requests() {
+        let policy = ServerPolicy::default();
+        let (mut input, reply) = PanelInput::new("old".into(), &policy);
+        input.expires = Instant::now();
+        input.dispatch(|_| panic!("expired input reached the panel"));
+        assert!(reply.recv().unwrap().is_err());
+        for accepted in [false, true] {
+            let (input, reply) = PanelInput::new("current".into(), &policy);
+            input.dispatch(|text| {
+                assert_eq!(text, "current");
+                accepted
+            });
+            assert_eq!(reply.recv().unwrap().is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn live_workers_lose_the_old_policy_on_change_and_shutdown() {
+        let snapshot = || {
+            ServerPolicy::from_settings(
+                &Settings::default(),
+                None,
+                CredentialAccess::Ready,
+                &CredentialIssues::default(),
+                "",
+                &Default::default(),
+            )
+        };
+        let old = snapshot();
+        let server = start(0, old.clone()).unwrap();
+        let worker = old.credentials().unwrap().clone();
+        let (input, reply) = PanelInput::new("queued".into(), &old);
+        let current = snapshot();
+        assert!(worker.ensure_current().is_ok());
+        server.update_policy(current.clone());
+        input.dispatch(|_| panic!("revoked input reached the panel"));
+        assert!(reply.recv().unwrap().is_err());
+        assert!(worker.ensure_current().is_err());
+        assert!(worker.model_key(&Settings::default()).is_err());
+        assert!(
+            worker
+                .secrets_for(
+                    &Settings::default(),
+                    ribotran_core::service::ServiceKind::Translate,
+                    "google"
+                )
+                .is_err()
+        );
+        assert!(current.credentials().unwrap().ensure_current().is_ok());
+        drop(server);
+        assert!(current.credentials().unwrap().ensure_current().is_err());
     }
 
     #[test]

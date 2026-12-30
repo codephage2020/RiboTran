@@ -16,6 +16,7 @@ use crate::config::{ModelConfig, ModelRequestFormat, Settings, TRANSLATE_ID};
 use crate::json::{compact, string_at};
 use crate::prompt::{self, ModelPrompt, ProcessingRequest};
 use crate::segment::SourcePartition;
+use crate::translate::{REDIRECT_MESSAGE, content_agent};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_MAX_TOKENS: i64 = 8192;
@@ -136,6 +137,7 @@ impl ModelError {
             Self::InvalidRequest => "无法构造请求".to_string(),
             Self::LengthRecoveryExhausted => "自动分段后仍超出模型服务限制".to_string(),
             Self::Http { status, .. } => match status {
+                300..=399 => REDIRECT_MESSAGE.to_string(),
                 401 | 403 => "服务商拒绝了 API Key".to_string(),
                 404 => "找不到端点或模型".to_string(),
                 429 => "请求太频繁或额度不足".to_string(),
@@ -176,6 +178,7 @@ impl ModelError {
                 "自动分段后仍超出模型服务的限制。检查模型配置和提示词后重试。".to_string()
             }
             Self::Http { status, .. } => match status {
+                300..=399 => REDIRECT_MESSAGE.to_string(),
                 401 | 403 => "服务商拒绝了 API Key。检查模型配置后重试。".to_string(),
                 404 => "找不到端点或模型。检查模型配置后重试。".to_string(),
                 429 => "请求太频繁或额度不足。稍后重试，持续出现时查看用量与额度。".to_string(),
@@ -221,7 +224,7 @@ impl ModelError {
 // Redaction
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SecretRedactor {
     forms: Vec<String>,
 }
@@ -258,6 +261,74 @@ impl SecretRedactor {
         push_unique(lower_encoded);
     }
 
+    fn add_endpoint_credentials(&mut self, endpoint: &str) {
+        if let Ok(url) = url::Url::parse(endpoint) {
+            self.add(url.username());
+            if let Some(value) = url.password() {
+                self.add(value);
+            }
+            for (name, value) in url.query_pairs() {
+                if is_credential(&name) {
+                    self.add(&value);
+                }
+            }
+        }
+    }
+
+    // URLs in reports and debug output never include user info, queries,
+    // or fragments. Keep the path so a wrong API route can be diagnosed.
+    fn display_url(&self, endpoint: &str) -> String {
+        let Ok(mut url) = url::Url::parse(endpoint) else {
+            return String::new();
+        };
+        if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+            return String::new();
+        }
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.set_query(None);
+        url.set_fragment(None);
+        self.redact(url.as_str())
+    }
+
+    fn add_body_credentials(&mut self, value: &Value, sensitive: bool) {
+        match value {
+            Value::Object(map) => {
+                for (name, child) in map {
+                    self.add_body_credentials(child, sensitive || is_credential(name));
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    self.add_body_credentials(child, sensitive);
+                }
+            }
+            Value::String(text) if sensitive => self.add(text),
+            _ => {}
+        }
+    }
+
+    fn mask_body(&self, value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (name, child) in map {
+                    if is_credential(name) {
+                        *child = Value::String(Self::MASK.into());
+                    } else {
+                        self.mask_body(child);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    self.mask_body(child);
+                }
+            }
+            Value::String(text) => *text = self.redact(text),
+            _ => {}
+        }
+    }
+
     pub fn redact(&self, text: &str) -> String {
         if self.forms.is_empty() {
             return text.to_string();
@@ -275,20 +346,22 @@ impl SecretRedactor {
     }
 }
 
-pub(crate) fn is_sensitive_header(name: &str) -> bool {
+pub(crate) fn is_credential(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase().replace(['-', '_'], "");
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "x-api-key"
-            | "api-key"
-            | "x-auth-token"
-            | "cookie"
-            | "x-authorization"
-            | "ocp-apim-subscription-key"
-            | "x-goog-api-key"
-            | "token"
-    )
+        lower.as_str(),
+        "key" | "cookie" | "setcookie" | "auth" | "sig" | "accesskeyid"
+    ) || [
+        "authorization",
+        "apikey",
+        "subscriptionkey",
+        "token",
+        "password",
+        "secret",
+        "signature",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
 }
 
 fn mask_sensitive_header_value(value: &str) -> String {
@@ -297,7 +370,10 @@ fn mask_sensitive_header_value(value: &str) -> String {
         return String::new();
     }
     if let Some((scheme, rest)) = trimmed.split_once(' ')
-        && !scheme.is_empty()
+        && matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "basic" | "bearer" | "token"
+        )
         && !rest.trim().is_empty()
     {
         return format!("{scheme} {}", SecretRedactor::MASK);
@@ -354,7 +430,7 @@ pub struct PreparedRequest {
 impl std::fmt::Debug for PreparedRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreparedRequest")
-            .field("url", &self.redactor.redact(&self.url))
+            .field("url", &self.redactor.display_url(&self.url))
             .field("format", &self.format)
             .field("display_headers", &self.display_headers)
             .field("timeout", &self.timeout)
@@ -368,6 +444,11 @@ pub fn prepare(
     api_key: &str,
     timeout: Duration,
 ) -> Result<PreparedRequest, ModelError> {
+    if settings.local_only {
+        return Err(ModelError::Provider(
+            "仅限本机处理，已暂停自选模型。".into(),
+        ));
+    }
     let missing: Vec<String> = settings
         .model
         .missing_fields(!api_key.is_empty())
@@ -408,13 +489,17 @@ pub fn build_prepared(
     configuration.merge_body(&mut body);
 
     let mut redactor = SecretRedactor::new(api_key);
+    redactor.add_endpoint_credentials(endpoint);
+    for (name, value) in &configuration.body {
+        redactor.add_body_credentials(value, is_credential(name));
+    }
     for (name, value) in &configuration.headers {
         if !crate::config::is_valid_header_name(name)
             || !crate::config::is_valid_header_value(value)
         {
             return Err(ModelError::InvalidRequest);
         }
-        if is_sensitive_header(name) {
+        if is_credential(name) {
             redactor.add(value);
             if let Some((_, rest)) = value.trim().split_once(' ') {
                 redactor.add(rest);
@@ -431,7 +516,7 @@ pub fn build_prepared(
                value: &str| {
         headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         headers.push((name.to_string(), value.to_string()));
-        let display_value = if is_sensitive_header(name) {
+        let display_value = if is_credential(name) {
             mask_sensitive_header_value(value)
         } else {
             redactor.redact(value)
@@ -627,23 +712,17 @@ pub fn send(
         return Err(ModelError::Cancelled);
     }
     let redactor = prepared.redactor.clone();
-    // Keep the connection pool warm across submissions. Credentials and timeouts
-    // belong to this request, including when the user switches models.
-    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .new_agent()
-    });
-
     let body = compact(&prepared.body);
-    let mut request = AGENT
+    let mut request = content_agent(&prepared.url)
         .post(&prepared.url)
         .config()
         .timeout_global(Some(prepared.timeout))
         .build();
     for (name, value) in &prepared.headers {
         request = request.header(name.as_str(), value.as_str());
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ModelError::Cancelled);
     }
     let mut response = request
         .send(body.as_bytes())
@@ -652,6 +731,13 @@ pub fn send(
     let status = response.status().as_u16();
     if let Some(record) = transcript.as_deref_mut() {
         record.record_status(status);
+    }
+    if response.status().is_redirection() {
+        return Err(ModelError::Http {
+            status,
+            provider_message: Some(REDIRECT_MESSAGE.to_string()),
+            body: String::new(),
+        });
     }
     let content_type = response
         .headers()
@@ -1238,6 +1324,10 @@ pub struct CheckReport {
 }
 
 pub fn check(settings: &Settings, api_key: &str) -> CheckReport {
+    check_with_cancel(settings, api_key, &AtomicBool::new(false))
+}
+
+pub fn check_with_cancel(settings: &Settings, api_key: &str, cancel: &AtomicBool) -> CheckReport {
     let started = Instant::now();
     let (my_language, foreign_language) = settings.request_languages();
     let request = ProcessingRequest::panel(
@@ -1246,56 +1336,47 @@ pub fn check(settings: &Settings, api_key: &str) -> CheckReport {
         my_language,
         foreign_language,
     );
-    let endpoint = settings.model.endpoint.clone();
-    let model = settings.model.model.clone();
-    let cancel = AtomicBool::new(false);
     let mut transcript = Transcript::default();
     let mut reply = String::new();
-
     let prepared = prepare(&request, settings, api_key, Duration::from_secs(60));
-    let outcome = match &prepared {
-        Ok(prepared) => send(prepared, &cancel, Some(&mut transcript), &mut |text| {
-            reply.push_str(text);
-        }),
-        Err(error) => Err(error.clone()),
-    };
-
-    let (url, display_headers, body) = match prepared {
-        Ok(prepared) => (
-            prepared.url.clone(),
-            prepared.display_headers.clone(),
-            Some(prepared.body),
+    let (outcome, redactor, url, display_headers, body) = match prepared {
+        Ok(mut prepared) => {
+            let outcome = send(&prepared, cancel, Some(&mut transcript), &mut |text| {
+                reply.push_str(text);
+            });
+            // Sanitize only after the wire request. Both GUI and CLI receive
+            // the same report, including on provider and streaming errors.
+            let redactor = prepared.redactor;
+            let url = redactor.display_url(&prepared.url);
+            redactor.mask_body(&mut prepared.body);
+            (
+                outcome,
+                redactor,
+                url,
+                prepared.display_headers,
+                Some(prepared.body),
+            )
+        }
+        Err(error) => (
+            Err(error),
+            SecretRedactor::new(api_key),
+            String::new(),
+            Vec::new(),
+            None,
         ),
-        Err(_) => (String::new(), Vec::new(), None),
     };
-    let elapsed = started.elapsed();
-    match outcome {
-        Ok(()) => CheckReport {
-            ok: !reply.is_empty(),
-            elapsed,
-            reply,
-            status: transcript.status,
-            transcript: transcript.text,
-            error: None,
-            endpoint,
-            model,
-            url,
-            display_headers,
-            body,
-        },
-        Err(error) => CheckReport {
-            ok: false,
-            elapsed,
-            reply,
-            status: transcript.status,
-            transcript: transcript.text,
-            error: Some(error),
-            endpoint,
-            model,
-            url,
-            display_headers,
-            body,
-        },
+    CheckReport {
+        ok: outcome.is_ok() && !reply.is_empty(),
+        elapsed: started.elapsed(),
+        reply: redactor.redact(&reply),
+        status: transcript.status,
+        transcript: redactor.redact(&transcript.text),
+        error: outcome.err(),
+        endpoint: redactor.display_url(&settings.model.endpoint),
+        model: redactor.redact(&settings.model.model),
+        url,
+        display_headers,
+        body,
     }
 }
 

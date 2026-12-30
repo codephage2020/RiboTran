@@ -16,15 +16,19 @@ use ribotran_core::document::{BlockKind, Format};
 
 use crate::components::{TextButton, TextButtonVariant, glyph};
 use crate::glass;
+use crate::settings::accessible;
 use crate::state::{AppState, DocumentLayout, DocumentPhase, DocumentSession};
 use crate::theme::{
     DOCUMENT_WIDE_WIDTH, DOCUMENT_WIDTH, RESULT_FONT_SIZE, RESULT_LINE_HEIGHT, Theme, theme,
 };
 
 pub struct DocumentView {
+    #[cfg(target_os = "macos")]
+    pub(crate) accessibility: accessible::Frame,
     state: Entity<AppState>,
     focus_handle: FocusHandle,
     list: ListState,
+    seen_generation: u64,
     seen_version: u64,
     seen_blocks: usize,
     seen_layout: DocumentLayout,
@@ -52,9 +56,12 @@ impl DocumentView {
                 .map_or(0, |session| session.changed_end)
         };
         let view = Self {
+            #[cfg(target_os = "macos")]
+            accessibility: Default::default(),
             state: state.clone(),
             focus_handle: cx.focus_handle(),
             list: ListState::new(blocks, ListAlignment::Top, px(600.)),
+            seen_generation: state.read(cx).document_generation,
             seen_version: version,
             seen_blocks: blocks,
             seen_layout: layout,
@@ -76,9 +83,11 @@ impl DocumentView {
                     session.map_or(0, |session| session.changed_end),
                 )
             };
-            if version == this.seen_version {
+            let generation = state.read(cx).document_generation;
+            if version == this.seen_version && generation == this.seen_generation {
                 return;
             }
+            this.seen_generation = generation;
             this.seen_version = version;
             if count != this.seen_blocks {
                 this.seen_blocks = count;
@@ -122,7 +131,7 @@ impl DocumentView {
         if self.saving {
             return;
         }
-        let (name, extension, source, target) = {
+        let (name, extension, source, generation) = {
             let state = self.state.read(cx);
             let Some(session) = state.document.as_ref() else {
                 return;
@@ -130,11 +139,14 @@ impl DocumentView {
             let Some(document) = session.document.as_ref() else {
                 return;
             };
+            if !session.has_output() {
+                return;
+            }
             (
                 document.suggested_name(&session.target),
                 document.format.output_extension(),
                 session.path.clone(),
-                session.target.clone(),
+                state.document_generation,
             )
         };
         let mut dialog = rfd::AsyncFileDialog::new()
@@ -153,10 +165,8 @@ impl DocumentView {
                 this.saving = false;
                 if let Some(file) = file {
                     this.state.update(cx, |state, cx| {
-                        // The same window can be reused while the picker is open.
-                        if state.document.as_ref().is_some_and(|session| {
-                            session.path == source && session.target == target
-                        }) {
+                        // Retrying the same path and language also starts a new job.
+                        if state.document_generation == generation {
                             state.save_document(file.path().to_path_buf(), cx);
                         }
                     });
@@ -171,8 +181,17 @@ impl DocumentView {
         let modifiers = event.keystroke.modifiers;
         let primary = primary_modifier(modifiers);
         let plain = primary && !modifiers.shift && !modifiers.alt;
+        let reading = !primary && !modifiers.alt && !modifiers.control && !modifiers.platform;
         if key == "escape" {
             window.remove_window();
+        } else if reading && key == "tab" {
+            if modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+        } else if reading && !modifiers.shift && self.scroll(&key) {
+            cx.notify();
         } else if let Some(layout) = plain.then(|| layout_shortcut(&key)).flatten() {
             self.state
                 .update(cx, |state, cx| state.set_document_layout(layout, cx));
@@ -190,6 +209,30 @@ impl DocumentView {
         }
         cx.stop_propagation();
         window.prevent_default();
+    }
+
+    fn scroll(&self, key: &str) -> bool {
+        if self.list.item_count() == 0 {
+            return false;
+        }
+        let line = px(RESULT_LINE_HEIGHT);
+        let page = (self.list.viewport_bounds().size.height - line).max(line);
+        match key {
+            "up" => self.list.scroll_by(-line),
+            "down" => self.list.scroll_by(line),
+            "pageup" => self.list.scroll_by(-page),
+            "pagedown" => self.list.scroll_by(page),
+            "home" => self.list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            }),
+            "end" => self.list.scroll_to(gpui::ListOffset {
+                item_ix: self.list.item_count(),
+                offset_in_item: px(0.),
+            }),
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -240,13 +283,19 @@ impl Render for DocumentView {
                 let status = match &session.phase {
                     DocumentPhase::Reading => "正在读取…".to_string(),
                     DocumentPhase::Translating => {
-                        format!("{} · {} / {}", session.target, session.done, session.total)
+                        format!(
+                            "{} · {} / {} · {}",
+                            session.target, session.done, session.total, session.processing_label
+                        )
                     }
                     DocumentPhase::Ready => session.note.clone().unwrap_or_else(|| {
                         if session.total == 0 {
                             "没有需要翻译的文字".to_string()
                         } else {
-                            format!("{} · {} 段", session.target, session.total)
+                            format!(
+                                "{} · {} 段 · {}",
+                                session.target, session.total, session.processing_label
+                            )
                         }
                     }),
                     DocumentPhase::Failed(message) => message.clone(),
@@ -388,11 +437,13 @@ fn render_shell(
         } else {
             TextButton::icon_only(id, icon, label)
         }
+        .keyboard()
     };
     div()
         .key_context("Document")
         .track_focus(&view.focus_handle)
         .on_key_down(cx.listener(DocumentView::on_key_down))
+        .on_children_prepainted(|_, window, cx| accessible::publish(window, cx, false))
         .flex()
         .flex_col()
         .size_full()
@@ -421,6 +472,12 @@ fn render_shell(
                                         .text_size(px(ui::ROW_TITLE))
                                         .line_height(px(ui::LABEL_LINE))
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .map(|el| {
+                                            accessible::description(
+                                                el.relative(),
+                                                header.title.clone(),
+                                            )
+                                        })
                                         .child(header.title),
                                 )
                                 .when_some(header.status, |row, status| {
@@ -442,6 +499,12 @@ fn render_shell(
                                                     .text_size(px(ui::CAPTION))
                                                     .line_height(px(ui::CAPTION_LINE))
                                                     .text_color(theme.text_secondary)
+                                                    .map(|el| {
+                                                        accessible::description(
+                                                            el.relative(),
+                                                            status.clone(),
+                                                        )
+                                                    })
                                                     .child(status),
                                             ),
                                     )
@@ -539,6 +602,7 @@ fn empty_view(message: EmptyMessage, theme: &Theme) -> Div {
                 .text_size(px(13.))
                 .line_height(px(21.))
                 .text_color(theme.text_secondary)
+                .map(|el| accessible::description(el.relative(), message.text.clone()))
                 .child(message.text),
         )
         .when_some(message.hint, |this, hint| {
@@ -548,12 +612,14 @@ fn empty_view(message: EmptyMessage, theme: &Theme) -> Div {
                     .text_size(px(ui::CAPTION))
                     .line_height(px(18.))
                     .text_color(theme.text_tertiary)
+                    .map(|el| accessible::description(el.relative(), hint))
                     .child(hint),
             )
         })
         .when(message.choose, |this| {
             this.child(
                 TextButton::new("document-choose", "选择文件…")
+                    .keyboard()
                     .icon("icons/plus.svg")
                     .variant(TextButtonVariant::Primary)
                     .on_click(|_, _, cx| crate::app::translate_file(cx)),
@@ -666,6 +732,12 @@ fn render_block(
                                 .text_size(px(13.))
                                 .text_color(theme.accent_text)
                                 .mb(px(4.))
+                                .map(|el| {
+                                    accessible::description(
+                                        el.relative(),
+                                        format!("{start} 到 {end}"),
+                                    )
+                                })
                                 .child(format!("{start}  →  {end}")),
                         )
                     },
@@ -707,6 +779,7 @@ fn translated_text(text: &str, kind: BlockKind, theme: &Theme) -> Div {
         .w_full()
         .font_family(theme.serif_font.clone())
         .text_color(theme.text_primary)
+        .map(|el| accessible::description(el.relative(), format!("译文，{text}")))
         .child(text.to_string());
     match kind {
         BlockKind::Heading(level) => base
@@ -727,6 +800,7 @@ fn source_text(text: &str, kind: BlockKind, theme: &Theme) -> Div {
         .w_full()
         .font_family(theme.ui_font.clone())
         .text_color(theme.text_secondary)
+        .map(|el| accessible::description(el.relative(), format!("原文，{text}")))
         .child(text.to_string());
     match kind {
         BlockKind::Heading(level) => base
@@ -746,6 +820,7 @@ fn code_block(text: &str, theme: &Theme) -> Div {
         .text_size(px(ui::LABEL))
         .line_height(px(20.))
         .text_color(theme.text_secondary)
+        .map(|el| accessible::description(el.relative(), format!("代码，{text}")))
         .child(text.to_string())
 }
 

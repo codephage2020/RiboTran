@@ -45,7 +45,7 @@
       }
       * { box-sizing: border-box; }
       body {
-        width: 326px;
+        width: 340px;
         margin: 0;
         padding: 16px;
         color: var(--text);
@@ -118,7 +118,7 @@
         transition: color 140ms ease-out, opacity 130ms ease-out, transform 140ms ease-out;
       }
       button:disabled { cursor: default; }
-      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
       button:enabled:hover { color: var(--accent); transform: translateY(-1px); }
       button:enabled:active { opacity: 0.78; transform: translateY(1px); }
       .modes {
@@ -143,7 +143,7 @@
       .modes:has([data-mode="bilingual"][aria-pressed="true"])::before { transform: translateX(100%); }
       .mode { flex: 1; height: 32px; }
       .mode[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
-      .actions { gap: 8px; margin-top: 14px; }
+      .actions { gap: 8px; margin-top: 12px; }
       .primary, .restore {
         border-color: var(--rim);
         background: var(--lens);
@@ -158,20 +158,56 @@
         flex-grow: 1.16;
       }
       .primary:disabled { color: var(--accent); background: var(--track); }
-      .restore:disabled, .mode:disabled { opacity: 0.6; }
+      .restore:disabled, .mode:disabled, #probe:disabled { opacity: 0.6; }
       .primary:has(.ribotran-dots) svg { display: none; }
       .primary[aria-busy="true"] svg { width: 26px; }
-      .hint {
-        align-items: flex-start;
+      .scope {
+        display: flex;
+        align-items: center;
         gap: 7px;
-        min-height: 36px;
-        margin: 15px 2px 0;
+        margin: 10px 2px 0;
+        min-height: 28px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .scope input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+      .hint, #hint, #connection-hint, .guide {
+        margin: 0 2px;
         color: var(--muted);
         font-size: 12px;
         line-height: 18px;
         overflow-wrap: anywhere;
       }
-      .hint svg { width: 14px; height: 14px; margin-top: 2px; }
+      .hint {
+        align-items: flex-start;
+        gap: 7px;
+      }
+      .hint svg { width: 16px; height: 16px; margin-top: 1px; }
+      #hint:not(:empty), #connection-hint:not(:empty) {
+        margin-top: 10px;
+        color: var(--accent);
+        font-weight: 500;
+      }
+      details { margin: 9px 5px 0; }
+      summary {
+        padding: 6px 0;
+        cursor: pointer;
+        color: var(--muted);
+        font-weight: 500;
+      }
+      summary:hover { color: var(--accent); }
+      #address { float: right; font-variant-numeric: tabular-nums; }
+      form { display: flex; align-items: center; gap: 9px; margin: 10px 2px 0; }
+      #port, #probe {
+        height: 32px;
+        font: inherit;
+        border: 1px solid var(--edge);
+        border-radius: 10px;
+        background: var(--lens);
+        padding: 4px 9px;
+      }
+      #port { min-width: 0; flex: 1; color: var(--text); font-variant-numeric: tabular-nums; }
+      #probe { color: var(--accent); font-weight: 600; }
       @media (prefers-reduced-motion: reduce) {
         button, .modes::before { transition: none; }
         button:enabled:hover, button:enabled:active { transform: none; }
@@ -183,7 +219,8 @@
       }
       @media (forced-colors: active) {
         body::before { display: none; }
-        .mode[aria-pressed="true"], .primary { border: 2px solid ButtonText; }
+        .mode[aria-pressed="true"], .primary, #port, #probe { border: 2px solid ButtonText; }
+        :focus-visible { outline-color: Highlight; }
       }
     </style>
   </head>
@@ -204,15 +241,30 @@
           双语
         </button>
       </div>
-      <div class="actions">
-        <button class="primary" id="go" type="button" aria-busy="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2L9 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 5L15.5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 5C11 9.25 7.6 13.75 2.4 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.1 8.5L11 15.25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 22L17.25 10.5L22 22M14.152 18L20.348 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>翻译此页</span></button>
-        <button class="restore" id="restore" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.484 9.966A8.25 8.25 0 1 0 7.518 5.992" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.148 7.274L7.518 5.992L8.8 2.362" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>还原原文</span></button>
-      </div>
+      <label class="scope">
+        <input type="checkbox" id="local-only" aria-describedby="scope-note" checked disabled>
+        仅本机处理
+      </label>
       <p class="hint">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12A10 10 0 1 1 22 12A10 10 0 1 1 2 12Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.4 7A1.6 1.6 0 1 1 13.6 7A1.6 1.6 0 1 1 10.4 7Z" fill="currentColor"/><path d="M12 11.25L12 17.75" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span id="hint" role="status" aria-live="polite">网页文字将发送给 RiboTran 中选用的翻译服务。</span>
+        <span id="scope-note" aria-live="polite">点「翻译此页」后，RiboTran 用本机翻译服务处理当前页文字。</span>
       </p>
+      <div class="actions">
+        <button class="primary" id="go" type="button" aria-describedby="scope-note" disabled aria-busy="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2L9 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 5L15.5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 5C11 9.25 7.6 13.75 2.4 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.1 8.5L11 15.25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 22L17.25 10.5L22 22M14.152 18L20.348 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>翻译此页</span></button>
+        <button class="restore" id="restore" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.484 9.966A8.25 8.25 0 1 0 7.518 5.992" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.148 7.274L7.518 5.992L8.8 2.362" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>还原原文</span></button>
+      </div>
+      <p id="hint" role="status" aria-live="polite"></p>
     </main>
+    <details id="connection">
+      <summary>本机连接<span id="address">127.0.0.1:60828</span></summary>
+      <p class="guide" id="guide">新配置的 HTTP 服务默认关闭。请在 RiboTran「设置 → 开放服务」开启 HTTP 服务，填入相同的端口。默认端口为 60828。</p>
+      <form id="connect" novalidate>
+        <label for="port">本机端口</label>
+        <input id="port" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" value="60828" aria-describedby="guide connection-hint" disabled>
+        <button id="probe" type="submit" disabled>测试连接</button>
+      </form>
+      <p id="connection-hint" role="status" aria-live="polite"></p>
+    </details>
     <script src="waiting.js"></script>
     <script src="popup.js"></script>
   </body>

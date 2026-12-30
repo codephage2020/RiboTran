@@ -61,7 +61,7 @@ pub struct ModelPrompt {
 
 pub fn build(request: &ProcessingRequest, settings: &Settings) -> ModelPrompt {
     let configured = settings.prompt_for(&request.mode);
-    let policy = if configured.trim().is_empty() {
+    let mut policy = if configured.trim().is_empty() {
         crate::config::TextAction::default_prompt(&request.mode)
             .unwrap_or("")
             .to_string()
@@ -69,6 +69,10 @@ pub fn build(request: &ProcessingRequest, settings: &Settings) -> ModelPrompt {
         configured.trim().to_string()
     };
 
+    if request.mode == TRANSLATE_ID && request.text.contains("RTTERM") {
+        policy.push('\n');
+        policy.push_str(crate::glossary::INSTRUCTION);
+    }
     let mut parameters = Map::new();
     parameters.insert("operation".to_string(), Value::String(request.mode.clone()));
     if let Some(target) = &request.layer_target_language {

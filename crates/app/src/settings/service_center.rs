@@ -451,7 +451,7 @@ impl SettingsView {
                     return;
                 }
                 if id == "setup-model" {
-                    this.recognition_open = false;
+                    this.translation_section = TranslationSection::Engines;
                     this.select_tab(SettingsTab::Translate, cx);
                     this.select_definition(kind, MODEL_SERVICE, cx);
                     return;

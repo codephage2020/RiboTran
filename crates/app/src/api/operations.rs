@@ -22,14 +22,28 @@ pub(super) fn lookup(
     to: Option<&str>,
     service: Option<&str>,
     local_only: bool,
+    credentials: Option<&HttpCredentials>,
 ) -> Result<Value, String> {
+    if let Some(credentials) = credentials {
+        credentials.ensure_current()?;
+    }
+    let target = to.map(target_language).transpose()?.unwrap_or(Lang::ZhCn);
+    // An explicitly requested dictionary still returns that dictionary's entry.
+    if service.is_none()
+        && let Some(answer) = ribotran_core::glossary::Matcher::new(&settings.glossary, target)
+            .prepare(text)
+            .and_then(|p| p.local())
+    {
+        return Ok(json!({"word":text, "service":"glossary", "text":answer,
+            "pronunciations":[], "definitions":[{"part":"个人术语","meanings":[answer]}],
+            "associations":[], "sentences":[]}));
+    }
     let preferred = settings.dictionary_service.clone();
     let id = service.unwrap_or(&preferred);
     if !service::definition(ServiceKind::Translate, id).is_some_and(|d| d.is_dictionary()) {
         return Err("请选择词典服务。".into());
     }
     select(settings, ServiceKind::Translate, Some(id), local_only)?;
-    let target = to.map(target_language).transpose()?.unwrap_or(Lang::ZhCn);
     if id == "ecdict" && target != Lang::ZhCn {
         return Err("ECDICT 提供简体中文释义。".into());
     }
@@ -37,8 +51,17 @@ pub(super) fn lookup(
         .translate_service_definition()
         .ok_or("请选择词典服务。")?;
     let entry = settings.service_entry(def.kind, id);
-    let result = translate::translate(def, &entry, &ServiceSecrets::new(), text, Lang::En, target)
-        .map_err(|error| error.explanation())?;
+    let result = translate::translate_with_cancel(
+        def,
+        &entry,
+        &ServiceSecrets::new(),
+        text,
+        Lang::En,
+        target,
+        None,
+        &request_cancel(credentials),
+    )
+    .map_err(|error| error.explanation())?;
     let pronunciations: Vec<_> = result
         .pronunciations
         .iter()
@@ -157,7 +180,7 @@ fn action(
     }
     let (my, foreign) = settings.request_languages();
     let request = ProcessingRequest::panel(source.into(), id.into(), my, foreign);
-    let cancel = AtomicBool::new(false);
+    let cancel = request_cancel(credentials);
     let result = if engine == WritingService::Model {
         let mut text = String::new();
         let key = model_key(&settings, credentials)?;
@@ -193,6 +216,9 @@ pub(super) fn write(
     // Resolve against non-secret configuration first. A local-only call must never
     // prompt for a key or silently route a failed local operation to the network.
     let resolve = || -> Result<WritingService, String> {
+        if local_only && settings.writing_service == WritingService::Model {
+            return Err("仅限本机处理，请指定本机写作模型。".into());
+        }
         let engine = writing::resolve(&settings, true, tool != Tool::Action)
             .ok_or("请指定可用的写作模型，例如 qwen3 或 qwen3-small。")?;
         if local_only && engine == WritingService::Model {
@@ -260,7 +286,7 @@ pub(super) fn write(
             Query::new(
                 Task::Reply,
                 target.display_name(),
-                "",
+                field("source").unwrap_or_default(),
                 "",
                 "",
                 message,
@@ -288,7 +314,7 @@ pub(super) fn write(
         && text.chars().count() <= 500
         && !language::is_my_language(text, "简体中文");
     query.offer_translation = offer_translation;
-    let output = query.run(engine, settings, &key, &AtomicBool::new(false), |_| {})?;
+    let output = query.run(engine, settings, &key, &request_cancel(credentials), |_| {})?;
     if tool == Tool::Explain {
         let reading = writing::reading(
             &output,
@@ -370,18 +396,13 @@ pub(super) fn document(
     let mut places = Vec::new();
     let mut texts = Vec::new();
     let mut chars = 0;
-    for (i, block) in document
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.translatable())
-    {
-        chars += block.text.chars().count();
+    for (i, text) in document.translation_segments() {
+        chars += text.chars().count();
         if chars > 256 * 1024 || texts.len() >= PAGE_MAX_TEXTS {
             return Err("请将文档拆分为每份 2000 段、262144 个字符以内。".into());
         }
         places.push(i);
-        texts.push(block.text.clone());
+        texts.push(text.to_owned());
     }
     if texts.is_empty() {
         return Err("文档中没有需要翻译的段落。".into());
@@ -392,12 +413,14 @@ pub(super) fn document(
         args["to"].as_str().map(str::trim),
         credentials,
     )?;
-    let segments = places.len();
-    let mut translated = vec![None; document.blocks.len()];
+    let segments = places.chunk_by(|left, right| left == right).count();
+    let mut translated = document.translations();
     for (i, text) in places.into_iter().zip(output) {
-        translated[i] = Some(text);
+        translated.push(&document, i, text);
     }
-    let data = document.render(&translated).map_err(|e| e.to_string())?;
+    let data = document
+        .render_translations(&translated)
+        .map_err(|e| e.to_string())?;
     if data.len() > 11 * 1024 * 1024 {
         return Err("导出文档超过 11 MB，请分段翻译。".into());
     }
@@ -433,7 +456,16 @@ pub(super) fn collect(
         .ok_or("请先在「动作」里选用一个生词本。")?;
     let entry = settings.service_entry(kind, def.id);
     let secrets = service_secrets(settings, kind, def.id, credentials)?;
-    let message = ribotran_core::collection::collect(def, &entry, &secrets, text, result)
-        .map_err(|_| "生词本写入失败，请检查服务及授权。")?;
+    let cancel = request_cancel(credentials);
+    let message = ribotran_core::collection::collect_with_cancel(
+        def, &entry, &secrets, text, result, &cancel,
+    )
+    .map_err(|_| {
+        if cancel.load(Ordering::Acquire) {
+            "设置已更改，请检查生词本。"
+        } else {
+            "生词本写入失败，请检查服务及授权。"
+        }
+    })?;
     Ok(json!({"text":message,"service":def.id,"saved":true}))
 }

@@ -108,6 +108,10 @@ impl EditorLayout {
     }
 
     fn index_for_point(&self, position: Point<Pixels>) -> usize {
+        self.index_at(position, true)
+    }
+
+    fn index_at(&self, position: Point<Pixels>, nearest_caret: bool) -> usize {
         if self.lines.is_empty() {
             return 0;
         }
@@ -121,9 +125,14 @@ impl EditorLayout {
                 } else {
                     point(position.x, (position.y - top).max(px(0.)))
                 };
-                let index = line
-                    .closest_index_for_position(within, self.line_height)
-                    .unwrap_or(0);
+                let index = if nearest_caret {
+                    line.closest_index_for_position(within, self.line_height)
+                } else {
+                    line.index_for_position(within, self.line_height)
+                }
+                // GPUI returns the nearest line edge in Err when the point
+                // falls outside the glyphs. The right margin means line end.
+                .unwrap_or_else(std::convert::identity);
                 return self.source_offset(self.line_starts[line_index] + index.min(line.len()));
             }
             top = bottom;
@@ -197,9 +206,100 @@ impl EditorLayout {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct AccessibleLayout {
+    layout: Rc<RefCell<Option<EditorLayout>>>,
+    scroll_offset: Pixels,
+}
+
+#[cfg(target_os = "macos")]
+impl AccessibleLayout {
+    fn current(&self, text: &str) -> Option<std::cell::Ref<'_, EditorLayout>> {
+        let value = self.layout.try_borrow().ok()?;
+        std::cell::Ref::filter_map(value, |v| {
+            v.as_ref().filter(|l| {
+                l.secret_boundaries.is_empty() && l.bounds.is_some() && l.text.as_ref() == text
+            })
+        })
+        .ok()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::platform::accessibility::TextLayout for AccessibleLayout {
+    fn lines(&self, text: &str) -> Option<crate::platform::accessibility::TextLines> {
+        let layout = self.current(text)?;
+        let starts = layout
+            .lines
+            .iter()
+            .zip(&layout.line_starts)
+            .flat_map(|(line, &base)| {
+                let wraps = line
+                    .wrap_boundaries()
+                    .iter()
+                    .map(move |b| base + line.runs()[b.run_ix].glyphs[b.glyph_ix].index);
+                std::iter::once(base).chain(wraps)
+            });
+        let first = (self.scroll_offset / layout.line_height).floor() as usize;
+        let after =
+            ((self.scroll_offset + layout.viewport_height) / layout.line_height).ceil() as usize;
+        crate::platform::accessibility::TextLines::from_layout(text, starts, first..after)
+    }
+
+    fn frame(&self, text: &str, range: Range<usize>) -> Option<crate::platform::ax::AxRect> {
+        let layout = self.current(text)?;
+        let bounds = layout.bounds?;
+        let range = range_from_utf16(text, &range);
+        let mut start = layout.point_for_index(range.start);
+        let end = layout.point_for_index(range.end);
+        // At a wrap GPUI's caret belongs to the previous row. A character
+        // starting there belongs to the next row.
+        if start.y < end.y {
+            let (line, within) = layout.line_for_index(range.start);
+            let line = layout.lines.get(line)?;
+            if line
+                .wrap_boundaries()
+                .iter()
+                .any(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].index == within)
+            {
+                start = point(px(0.), start.y + layout.line_height);
+            }
+        }
+        let (x, width) = if start.y == end.y {
+            (start.x.min(end.x), (end.x - start.x).abs().max(px(1.)))
+        } else {
+            (px(0.), bounds.size.width)
+        };
+        Some(crate::platform::ax::AxRect {
+            x: f32::from(bounds.left() + x).into(),
+            y: f32::from(bounds.top() + start.y - self.scroll_offset).into(),
+            width: f32::from(width).into(),
+            height: f32::from(end.y - start.y + layout.line_height).into(),
+        })
+    }
+
+    fn index(&self, text: &str, x: f64, y: f64) -> Option<usize> {
+        let layout = self.current(text)?;
+        let bounds = layout.bounds?;
+        let position = point(px(x as f32), px(y as f32));
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let local = point(
+            position.x - bounds.left(),
+            position.y - bounds.top() + self.scroll_offset,
+        );
+        Some(offset_to_utf16(text, layout.index_at(local, false)))
+    }
+}
+
 pub struct TextArea {
     focus_handle: FocusHandle,
     secret: bool,
+    #[cfg(target_os = "macos")]
+    ax_label: Option<&'static str>,
+    #[cfg(target_os = "macos")]
+    hide_value: bool,
     text: String,
     selection: Range<usize>,
     selection_reversed: bool,
@@ -221,6 +321,10 @@ impl TextArea {
         Self {
             focus_handle: cx.focus_handle().tab_stop(true),
             secret: false,
+            #[cfg(target_os = "macos")]
+            ax_label: None,
+            #[cfg(target_os = "macos")]
+            hide_value: false,
             text: String::new(),
             selection: 0..0,
             selection_reversed: false,
@@ -231,6 +335,21 @@ impl TextArea {
             max_height,
             is_selecting: false,
             highlight: None,
+        }
+    }
+
+    pub fn accessibility(self, name: &'static str, hide_value: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let mut input = self;
+            input.ax_label = Some(name);
+            input.hide_value = hide_value;
+            input
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (name, hide_value);
+            self
         }
     }
 
@@ -307,6 +426,31 @@ impl TextArea {
 
     pub fn focus(&self, window: &mut Window) {
         window.focus(&self.focus_handle);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn accessible_edit(
+        &mut self,
+        edit: crate::platform::accessibility::Edit,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use crate::platform::accessibility::Edit;
+        if self.secret || self.hide_value {
+            return;
+        }
+        self.focus(window);
+        match edit {
+            Edit::Value(text) => self.set_text(text, cx),
+            Edit::Replace(text) => self.replace_selection(&text, cx),
+            Edit::Selection(range) => {
+                self.selection = range_from_utf16(&self.text, &range);
+                self.selection_reversed = false;
+                self.marked_range = None;
+                self.ensure_cursor_visible();
+                cx.notify();
+            }
+        }
     }
 
     fn cursor_offset(&self) -> usize {
@@ -1107,7 +1251,8 @@ fn range_from_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
 
 impl Render for TextArea {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        div()
+        let input = div()
+            .relative()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -1135,7 +1280,46 @@ impl Render for TextArea {
             // Clip scrolled glyphs, the caret and highlights to this editor.
             .overflow_hidden()
             .w_full()
-            .child(TextAreaElement { input: cx.entity() })
+            .child(TextAreaElement { input: cx.entity() });
+        #[cfg(target_os = "macos")]
+        let input = {
+            let app = _window.to_async(cx);
+            let editor = cx.weak_entity();
+            let readable = !self.secret && !self.hide_value;
+            let field = crate::platform::accessibility::Editor {
+                multiline: self.max_height > px(30.),
+                secure: self.secret,
+                content: readable.then(|| {
+                    (
+                        self.text.clone(),
+                        range_to_utf16(&self.text, &self.selection),
+                    )
+                }),
+                layout: readable.then(|| {
+                    Box::new(AccessibleLayout {
+                        layout: self.layout.clone(),
+                        scroll_offset: self.scroll_offset,
+                    }) as Box<dyn crate::platform::accessibility::TextLayout>
+                }),
+                edit: Rc::new(move |edit| {
+                    let editor = editor.clone();
+                    app.spawn(async move |cx| {
+                        let _ = cx.update(|window, cx| {
+                            let _ = editor
+                                .update(cx, |this, cx| this.accessible_edit(edit, window, cx));
+                        });
+                    })
+                    .detach();
+                }),
+            };
+            let label = self.ax_label.unwrap_or(&self.placeholder).to_owned();
+            input.child(crate::settings::accessible::editor(
+                label,
+                field,
+                self.focus_handle.clone(),
+            ))
+        };
+        input
     }
 }
 

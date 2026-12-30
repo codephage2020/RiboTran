@@ -24,21 +24,25 @@ run_dom_test() {
 cp packaging/browser-extension/content.js packaging/browser-extension/waiting.js "$tmp/"
 cat > "$tmp/test.html" <<'HTML'
 <!doctype html><meta charset="UTF-8">
-<p id="source"><a id="link">Hello world</a></p>
+<section contenteditable="false"><p id="source"><a id="link">Hello world</a></p></section>
 <p contenteditable="plaintext-only">Draft</p>
+<div role="textbox"><p>Unsent message</p></div>
+<p>Search <span role="searchbox">Private search</span></p>
 <p><input value="private">Form</p>
 <section translate="no"><p>Protected text</p></section>
 <p>Mixed <span translate="no">product name</span></p>
 <p hidden>Hidden paragraph</p>
 <script>
-let receive, respond, clicks = 0;
+let receive, respond, clicks = 0, stops = 0;
 const source = document.querySelector("#source");
 const original = document.querySelector("#link");
 original.onclick = () => clicks++;
 window.chrome ??= {};
 window.chrome.runtime = {
   onMessage: {addListener(fn) { receive = fn; }},
-  sendMessage({texts}) {
+  sendMessage({type, texts, port, localOnly}) {
+    if (type === "ribotran-page-stop") { stops++; return Promise.resolve({ok:true}); }
+    if (port !== 42155 || !localOnly) throw Error("wrong processing scope");
     if (texts.length !== 1 || texts[0] !== "Hello world") throw Error("unexpected text");
     return new Promise(resolve => { respond = () => resolve({ok:true,data:["你好"]}); });
   }
@@ -47,7 +51,8 @@ window.chrome.runtime = {
 <script src="waiting.js"></script>
 <script src="content.js"></script>
 <script>
-const translate = mode => new Promise(resolve => receive({type:"ribotran-page-translate",mode}, {}, resolve));
+const translate = (mode, localOnly = true) => new Promise(resolve =>
+  receive({type:"ribotran-page-translate", mode, port:42155, localOnly}, {}, resolve));
 const restore = () => receive({type:"ribotran-page-restore"}, {}, () => {});
 const statusOfPage = () => new Promise(resolve => receive({type:"ribotran-page-status"}, {}, resolve));
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -70,6 +75,7 @@ function check(value) { if (!value) throw Error("assertion failed"); }
   await wait(150);
   check(!pageIndicator());
   check(await statusOfPage() === null);
+  check(stops === 1);
   respond();
   check((await job).cancelled && source.firstChild === original);
   job = translate();
@@ -84,6 +90,7 @@ function check(value) { if (!value) throw Error("assertion failed"); }
   check(!pageIndicator() && !dots.isConnected);
   stale(); check((await job).cancelled);
   check((await statusOfPage()).mode === "bilingual" && (await statusOfPage()).busy);
+  check((await statusOfPage()).port === 42155 && (await statusOfPage()).localOnly);
   respond(); check((await fresh).count === 1 && source.nextElementSibling.textContent === "你好");
   check(!(await statusOfPage()).busy && (await statusOfPage()).result.count === 1);
   restore(); check(!document.querySelector(".ribotran-translation"));
@@ -93,6 +100,16 @@ function check(value) { if (!value) throw Error("assertion failed"); }
   job = translate(); respond();
   check((await job).count === 2 && duplicate.textContent === "你好");
   restore(); duplicate.remove();
+  job = translate();
+  const previousStops = stops;
+  window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+  check(stops === previousStops + 1 && await statusOfPage() === null);
+  respond();
+  check((await job).cancelled && source.firstChild === original);
+  job = translate(); respond();
+  check((await job).ok && source.textContent === "你好");
+  window.dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+  check(source.textContent === "Hello world" && source.firstChild === original);
   job = translate(); source.textContent = "Updated"; respond();
   check((await job).count === 0 && source.textContent === "Updated");
   source.remove();
@@ -127,7 +144,8 @@ function check(value) { if (!value) throw Error("assertion failed"); }
   const formula = technical.querySelector("#eq");
   for (const mode of ["translation", "bilingual"]) {
     const sent = [];
-    chrome.runtime.sendMessage = async ({texts}) => {
+    chrome.runtime.sendMessage = async ({texts, port, localOnly}) => {
+      check(port === 42155 && localOnly === (mode === "translation"));
       sent.push(...texts);
       return {ok:true, data:texts.map(t => ({
         "Call ⟦0⟧ now.": mode === "bilingual" ? "立即调用 [0]。" : "立即调用 ⟦0⟧。",
@@ -138,7 +156,7 @@ function check(value) { if (!value) throw Error("assertion failed"); }
         "Press": "按下", "once.": "一次。",
       })[t])};
     };
-    check((await translate(mode)).count === 5);
+    check((await translate(mode, mode === "translation")).count === 5);
     check(sent.join("|") ===
       "Call ⟦0⟧ now.|Use ⟦0⟧ here.|Compare ⟦0⟧ and ⟦1⟧.|Press ⟦0⟧ once." +
       "|Compare|and|Press|once.");
@@ -162,7 +180,8 @@ function check(value) { if (!value) throw Error("assertion failed"); }
     return p;
   });
   const batches = [];
-  chrome.runtime.sendMessage = async ({texts}) => {
+  chrome.runtime.sendMessage = async ({texts, port, localOnly}) => {
+    check(port === 42155 && localOnly);
     if (!batches.length) {
       check(!pageIndicator());
       await wait(400);
@@ -188,6 +207,9 @@ function check(value) { if (!value) throw Error("assertion failed"); }
     return {ok:true,data:[]};
   };
   check(!(await translate()).ok && countedWithoutDots && !pageIndicator());
+  chrome.runtime.sendMessage = async () => ({ok:false,disconnected:true,message:"连接已中断"});
+  const failed = await translate();
+  check(failed.disconnected && failed.message === "连接已中断");
   document.body.dataset.result = "passed";
 })().catch(e => document.body.dataset.error = String(e));
 </script>
@@ -200,42 +222,53 @@ sed '/<script src="popup.js"/,$d' packaging/browser-extension/popup.html > "$tmp
 cat >> "$tmp/popup.html" <<'HTML'
 <script>
 window.chrome ??= {};
-let result = {ok: true, count: 5}, savedMode, finishRead;
-window.fetch = async () => ({json: async () => ({code: 200, data: "RiboTran"})});
+let result = {ok: true, count: 5}, finishRead;
+const saved = {}, probes = [], actions = [], injections = [];
+let probe = async () => ({ok:true});
 Object.assign(chrome, {
-  storage: {local: {get: () => new Promise(resolve => { finishRead = resolve; }), set: x => savedMode = x.mode}},
-  tabs: {query: async () => [{id:1,url:"https://example.test/"}], sendMessage: async () => result},
-  scripting: {executeScript: async () => {}}
+  runtime: {sendMessage: message => { probes.push(message); return probe(message); }},
+  storage: {local: {get: () => new Promise(resolve => { finishRead = resolve; }), set: x => Object.assign(saved,x)}},
+  tabs: {query: async () => [{id:1,url:"https://example.test/"}], sendMessage: async (_, message) => {
+    if (message.type === "ribotran-page-status") return null;
+    actions.push(message); return result;
+  }},
+  scripting: {executeScript: async spec => {injections.push(spec);}}
 });
 </script>
 <script src="popup.js"></script>
 <script>
-document.addEventListener("DOMContentLoaded", async () => {
+document.addEventListener("DOMContentLoaded", () => (async () => {
   const check = ok => {if (!ok) throw Error("popup assertion failed")};
   const modes = [...document.querySelectorAll(".mode")];
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   await Promise.resolve();
   check(modes[0].getAttribute("aria-pressed") === "true");
   check(document.querySelector(".modes").getAttribute("aria-label") === "显示方式");
   check(document.body.scrollWidth <= document.body.clientWidth);
   modes[1].click();
-  check(savedMode === "bilingual" && modes[1].getAttribute("aria-pressed") === "true");
+  check(saved.mode === "bilingual" && modes[1].getAttribute("aria-pressed") === "true");
+  check(!probes.length && $("go").disabled && $("local-only").checked);
   finishRead({mode:"translation"});
-  await Promise.resolve();
+  await wait(1);
   check(modes[1].getAttribute("aria-pressed") === "true");
   check(document.documentElement.dataset.ready === "true");
+  check(probes.length === 1 && probes[0].port === 60828 && probes[0].type === "ribotran-page-check");
+  check(!actions.length && !$("go").disabled && !$("connection").open);
+  check($("go").getAttribute("aria-describedby") === "scope-note");
   const job = translatePage();
   check($("go").disabled && modes.every(b => b.disabled) && !$("restore").disabled);
+  check($("port").disabled && $("probe").disabled && $("local-only").disabled);
   check($("go").textContent === "翻译中" && !$("go").querySelector(".ribotran-dots"));
   check($("go").querySelector("svg") && $("restore").querySelector("svg"));
   check($("go").getAttribute("aria-busy") === "true" && $("restore").textContent === "停止并还原");
   const translationIcon = $("go").querySelector("svg");
   check(translationIcon.getClientRects().length);
   await job;
+  check(actions[0].port === 60828 && actions[0].localOnly && actions[0].mode === "bilingual");
   check(!$("go").querySelector(".ribotran-dots") && translationIcon.getClientRects().length);
   check($("state").textContent === "已连接" && $("hint").textContent === "已翻译 5 段。");
   check(!$("go").disabled && modes.every(b => !b.disabled));
   check($("go").getAttribute("aria-busy") === "false" && $("restore").textContent === "还原原文");
-  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   await wait(400);
   check(!$("go").querySelector(".ribotran-dots"));
   setBusy(true);
@@ -250,20 +283,76 @@ document.addEventListener("DOMContentLoaded", async () => {
   setBusy(false);
   check(!dots.isConnected && !$("go").disabled);
   check(translationIcon.getClientRects().length && $("go").textContent === "翻译此页");
+  const scriptsBeforeRestore = injections.length;
   for (result of [{ok:false}, undefined]) {
     await restorePage();
-    check($("hint").textContent === "当前页面无法还原，请刷新页面。");
+    check($("hint").textContent.includes("更新过扩展") && $("hint").textContent.includes("保存页面内容后刷新"));
   }
+  result = {ok:true,restored:false};
+  await restorePage();
+  check($("hint").textContent === "当前页没有需要还原的译文。");
+  check(injections.length === scriptsBeforeRestore);
   result = {ok:true};
   await restorePage();
   check($("hint").textContent === "已还原原文。");
-  window.fetch = async () => { throw new Error("offline"); };
+  probe = async () => ({ok:false, disconnected:true, message:"无法连接端口 60828"});
   await checkConnection();
   check($("state").textContent === "未连接" && !$("state").classList.contains("on"));
-  check($("hint").textContent.includes("设置 → 开放服务"));
-  check($("hint").textContent.includes("60828") && document.body.scrollWidth <= document.body.clientWidth);
+  check($("connection").open && $("go").disabled && !$("restore").disabled && !$("probe").disabled);
+  check($("guide").textContent.includes("设置 → 开放服务"));
+  check($("connection-hint").textContent.includes("60828") && document.body.scrollWidth <= document.body.clientWidth);
+  const edit = value => { $("port").value = value; $("port").dispatchEvent(new Event("input")); };
+  const checked = probes.length;
+  for (const invalid of ["", "0", "-7", "1.5", "7e3", "65536", "80@other"]) {
+    edit(invalid); $("probe").click();
+    check(probes.length === checked && $("go").disabled && $("port").getAttribute("aria-invalid") === "true");
+  }
+  let finishProbe;
+  probe = () => new Promise(resolve => {finishProbe = resolve;});
+  edit("42001"); $("probe").click();
+  check($("probe").disabled && $("go").disabled);
+  edit("42002"); finishProbe({ok:true}); await wait(1);
+  check($("go").disabled && !saved.port && !$("probe").disabled);
+  probe = async () => ({ok:true});
+  $("probe").click(); await wait(1);
+  check(!$("go").disabled && saved.port === 42002 && $("address").textContent === "127.0.0.1:42002");
+  $("local-only").click();
+  check(saved.localOnly === false && $("scope-note").textContent.includes("在线服务"));
+  modes[1].dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowLeft"}));
+  check(document.activeElement === modes[0] && saved.mode === "translation");
+  await translatePage();
+  check(actions.at(-1).port === 42002 && actions.at(-1).localOnly === false);
+  result = {ok:false,disconnected:true,message:"身份检查失败"};
+  await translatePage();
+  check($("go").disabled && $("connection").open && $("connection-hint").textContent === result.message);
+  result = {ok:true};
+  await restorePage();
+  check($("go").disabled && $("hint").textContent === "已还原原文。");
+  // A previous job on another port must not change the next job's scope.
+  $("local-only").click();
+  let state = {busy:true, mode:"bilingual", port:42003, localOnly:false};
+  chrome.tabs.sendMessage = async () => state;
+  await resumePage(revision);
+  check($("go").disabled && !$("local-only").checked && $("local-only").disabled);
+  check($("port").value === "42003" && modes[1].getAttribute("aria-pressed") === "true");
+  state = {busy:false, result:{ok:true,count:1}};
+  await wait(450);
+  check(!$("go").disabled && $("local-only").checked && !$("local-only").disabled);
+  check($("port").value === "42002" && modes[0].getAttribute("aria-pressed") === "true");
+  check(saved.port === 42002 && saved.localOnly && saved.mode === "translation");
+  // A failure on a previous port cannot invalidate a fresh connection.
+  state = {busy:false,result:{ok:false,disconnected:true,message:"无法连接端口 42003"}};
+  await resumePage(revision);
+  check($("hint").textContent.includes("上次翻译") && !$("hint").textContent.includes("42003"));
+  check(!$("go").disabled && $("state").textContent === "已连接");
+  state = {busy:true, mode:"bilingual", port:42003, localOnly:false};
+  await resumePage(revision);
+  state = {busy:false,result:{ok:false,disconnected:true,message:"无法连接端口 42003"}};
+  await wait(450);
+  check($("hint").textContent.includes("上次翻译") && $("port").value === "42002");
+  check(!$("go").disabled && $("state").textContent === "已连接");
   document.body.dataset.result = "passed";
-});
+})().catch(e => document.body.dataset.error = e.stack));
 </script>
 </body></html>
 HTML

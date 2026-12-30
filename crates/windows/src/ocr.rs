@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::Regex;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -97,7 +98,19 @@ pub fn recognize_text(path: &Path) -> Result<String, OcrError> {
 }
 
 pub fn recognize_bytes(bytes: &[u8]) -> Result<String, OcrError> {
+    recognize_bytes_with_cancel(bytes, &AtomicBool::new(false))
+}
+
+fn check_active(cancel: &AtomicBool) -> Result<(), OcrError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(OcrError::Failed("识别已停止。".into()));
+    }
+    Ok(())
+}
+
+pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<String, OcrError> {
     use image::ImageDecoder;
+    check_active(cancel)?;
     let decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| OcrError::Unreadable)?
@@ -134,11 +147,13 @@ pub fn recognize_bytes(bytes: &[u8]) -> Result<String, OcrError> {
     .map_err(|error| OcrError::Failed(error.to_string()))?;
 
     let engine = create_engine()?;
+    check_active(cancel)?;
     let result = engine
         .RecognizeAsync(&bitmap)
         .map_err(|error| OcrError::Failed(error.to_string()))?
         .get()
         .map_err(|error| OcrError::Failed(error.to_string()))?;
+    check_active(cancel)?;
     // OcrResult.Text concatenates lines with spaces, losing paragraph boundaries.
     let failed = |error: windows::core::Error| OcrError::Failed(error.to_string());
     let lines = result.Lines().map_err(failed)?;
@@ -215,6 +230,14 @@ fn collapse_cjk_spaces(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_precedes_decoding_and_system_ocr() {
+        assert!(
+            recognize_bytes_with_cancel(&[], &AtomicBool::new(true))
+                .is_err_and(|error| error.to_string().contains("已停止"))
+        );
+    }
 
     #[test]
     fn keeps_times_and_gate_codes_together_without_joining_unrelated_numbers() {

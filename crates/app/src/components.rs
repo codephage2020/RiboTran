@@ -213,16 +213,21 @@ impl RenderOnce for TextButton {
                 .when(large, |el| el.bg(t.surface_dim))
         };
         let wash = t.surface_dim;
-        let accessible_label = keyboard.then(|| {
-            accessible_label.unwrap_or_else(|| {
-                if icon_only {
-                    hint.as_ref().map(ToString::to_string).unwrap_or_default()
-                } else {
-                    label.to_string()
-                }
-            })
+        let accessible_label = accessible_label.unwrap_or_else(|| {
+            if icon_only {
+                hint.as_ref().map(ToString::to_string).unwrap_or_default()
+            } else {
+                label.to_string()
+            }
         });
+        let accessible_label = if selected && !accessible_label.contains("已选中") {
+            format!("{accessible_label}，已选中")
+        } else {
+            accessible_label
+        };
         let selection_id = id.clone();
+        #[cfg(target_os = "macos")]
+        let focus_id = id.clone();
         surface
             .id(id)
             .flex()
@@ -268,8 +273,19 @@ impl RenderOnce for TextButton {
                         let click = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
                             handler(event, window, cx)
                         };
-                        if let Some(label) = accessible_label {
-                            crate::settings::accessible::button(el, label, click)
+                        if !accessible_label.is_empty() {
+                            #[cfg(target_os = "macos")]
+                            if keyboard {
+                                return crate::settings::accessible::keyboard_button(
+                                    el,
+                                    focus_id,
+                                    accessible_label,
+                                    click,
+                                    window,
+                                    _cx,
+                                );
+                            }
+                            crate::settings::accessible::button(el, accessible_label, click)
                         } else {
                             el.on_click(click)
                         }

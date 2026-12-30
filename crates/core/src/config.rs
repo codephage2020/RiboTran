@@ -682,11 +682,19 @@ pub struct Settings {
     /// Translate text copied to the clipboard while RiboTran is running.
     #[serde(default)]
     pub clipboard_monitor: bool,
+    /// Applies to all content processing. Callers may tighten this restriction only.
+    pub local_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glossary: Vec<crate::glossary::Term>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::glossary::EnglishSpelling::original"
+    )]
+    pub english_spelling: crate::glossary::EnglishSpelling,
     /// Show the action bar next to a selection in another application.
     #[serde(default = "default_selection_bar")]
     pub selection_bar: bool,
     /// The local HTTP interface used for external calls.
-    #[serde(default = "default_server_enabled")]
     pub server_enabled: bool,
     /// Opt in separately to local HTTP clients adding words to the chosen collector.
     pub http_collection: bool,
@@ -737,9 +745,6 @@ fn default_recognize_service() -> String {
 fn default_tts_service() -> String {
     "system".to_string()
 }
-fn default_server_enabled() -> bool {
-    true
-}
 fn default_selection_bar() -> bool {
     true
 }
@@ -770,8 +775,11 @@ impl Default for Settings {
             tts_service: default_tts_service(),
             collection_service: String::new(),
             clipboard_monitor: false,
+            local_only: false,
+            glossary: Vec::new(),
+            english_spelling: Default::default(),
             selection_bar: default_selection_bar(),
-            server_enabled: default_server_enabled(),
+            server_enabled: false,
             http_collection: false,
             server_port: default_server_port(),
             server_lan: false,
@@ -926,6 +934,10 @@ impl Settings {
                 self.services.push(ServiceEntry::new(kind, id));
             }
         }
+        if self.local_only {
+            self.server_lan = false;
+            self.http_collection = false;
+        }
         self.server_auth_required |= self.server_lan;
         if self.server_port == 0 {
             self.server_port = default_server_port();
@@ -993,6 +1005,12 @@ impl Settings {
             }
         }
         removed
+    }
+
+    /// Fail closed for unrecognized engines and custom gateways. The app
+    /// resolves the built-in system model separately from a configured one.
+    pub fn permits_service(&self, kind: ServiceKind, id: &str) -> bool {
+        !self.local_only || service::definition(kind, id).is_some_and(|d| d.is_local())
     }
 
     /// Services of one kind the user turned on, in configuration order.
@@ -1246,6 +1264,32 @@ fn parse_headers(value: &str) -> Result<BTreeMap<String, String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_profiles_require_http_opt_in_and_existing_preferences_survive() {
+        assert!(!Settings::default().server_enabled);
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"server_enabled":true}"#)
+                .unwrap()
+                .normalized()
+                .server_enabled
+        );
+        let s = Settings {
+            local_only: true,
+            server_lan: true,
+            http_collection: true,
+            ..Default::default()
+        }
+        .normalized();
+        assert!(!s.server_lan && !s.http_collection);
+        assert!(!s.permits_service(ServiceKind::Translate, "unknown"));
+        assert!(!s.permits_service(ServiceKind::Translate, MODEL_SERVICE));
+        assert!(!s.permits_service(ServiceKind::Translate, "google"));
+        assert!(s.permits_service(ServiceKind::Translate, "ecdict"));
+        assert!(s.permits_service(ServiceKind::Recognize, SYSTEM_OCR));
+        assert!(s.permits_service(ServiceKind::Tts, "system"));
+        assert!(!s.permits_service(ServiceKind::Collection, "anki"));
+    }
 
     #[test]
     fn shortcuts_round_trip() {

@@ -5,8 +5,6 @@
 //! with physical screen rectangles. The layer and the screenshot path use those
 //! rectangles directly; Windows screen coordinates already grow downward.
 
-use std::time::Duration;
-
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -20,12 +18,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
     UIA_TextControlTypeId, UIA_TextPatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::app::{top_level_window, windows_of_pid};
-use crate::pasteboard::PasteboardSnapshot;
 
 pub const AX_FOCUSED_UI_ELEMENT: &str = "AXFocusedUIElement";
 pub const AX_SELECTED_TEXT: &str = "AXSelectedText";
@@ -465,38 +460,56 @@ pub fn element_text(pid: i32) -> Option<String> {
     text_of(&element)
 }
 
-/// Replace the selection by putting `text` on the clipboard and sending Ctrl+V.
-///
-/// UI Automation's `TextPattern` is read-only: there is no `InsertText` in the Windows
-/// client API. The panel itself uses the same clipboard route when the Accessibility
-/// route is unavailable on macOS, and restores the user's clipboard afterwards.
-pub fn replace_selected_text(pid: i32, text: &str) -> bool {
-    let foreground = unsafe { GetForegroundWindow() };
-    let mut foreground_pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(foreground, Some(&mut foreground_pid));
-    }
-    if foreground_pid != pid as u32 {
-        let Some(window) = top_level_window(pid) else {
-            return false;
-        };
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
+/// Keep the UIA client alive until its range and element have been released.
+/// Only the exact focused field and a single selection can receive a paste.
+pub struct SelectionTarget {
+    element: IUIAutomationElement,
+    range: IUIAutomationTextRange,
+    pub text: String,
+    pid: i32,
+    session: AutomationSession,
+}
+
+impl SelectionTarget {
+    fn read(
+        session: &IUIAutomation,
+        pid: i32,
+    ) -> Option<(IUIAutomationElement, IUIAutomationTextRange, String)> {
+        let element = unsafe { session.GetFocusedElement() }.ok()?;
+        if unsafe { element.CurrentProcessId() }.ok()? != pid
+            || unsafe { element.CurrentIsPassword() }.ok()?.as_bool()
+        {
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(40));
+        let selection = unsafe { text_pattern(&element)?.GetSelection() }.ok()?;
+        if unsafe { selection.Length() }.ok()? != 1 {
+            return None;
+        }
+        let range = unsafe { selection.GetElement(0) }.ok()?;
+        let text = String::from_utf16(&unsafe { range.GetText(-1) }.ok()?).ok()?;
+        (!text.trim().is_empty()).then_some((element, range, text))
     }
-    let snapshot = PasteboardSnapshot::take();
-    if !crate::pasteboard::try_write_text(text) {
-        return false;
+
+    pub fn capture(pid: i32) -> Option<Self> {
+        let session = automation()?;
+        let (element, range, text) = Self::read(&session, pid)?;
+        Some(Self {
+            element,
+            range,
+            text,
+            pid,
+            session,
+        })
     }
-    let expected = crate::pasteboard::change_count();
-    let sent = crate::keys::send_command_v();
-    if sent {
-        std::thread::sleep(Duration::from_millis(160));
+
+    pub fn is_current(&self) -> bool {
+        Self::read(&self.session, self.pid).is_some_and(|(element, range, text)| {
+            self.text == text
+                && unsafe { self.session.CompareElements(&self.element, &element) }
+                    .is_ok_and(|v| v.as_bool())
+                && unsafe { self.range.Compare(&range) }.is_ok_and(|v| v.as_bool())
+        })
     }
-    // A copy made while the target processes Ctrl+V belongs to the user.
-    crate::pasteboard::restore_if_unchanged(&snapshot, expected);
-    sent
 }
 
 /// Whether an element's name is content the user could select, rather than a label for a

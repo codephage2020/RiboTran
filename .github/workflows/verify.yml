@@ -31,6 +31,10 @@ jobs:
           print('Registry grid versions:', versions)
           PY
       - run: python3 scripts/test-pages.py
+      - run: python3 scripts/test-language.py --validate
+      - run: python3 scripts/test-language.py --context --validate
+      - run: python3 scripts/test-language.py --fidelity --validate
+      - run: python3 scripts/test-language.py --appraisal --validate
       - run: python3 scripts/test-release.py
       - run: node --test scripts/test-*.cjs
       - run: node --check pages/main.js

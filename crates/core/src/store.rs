@@ -81,6 +81,19 @@ impl Store {
         })
     }
 
+    /// Commit a preference to disk before readers or automatic triggers see it.
+    pub fn update(
+        &self,
+        settings: &mut Settings,
+        edit: impl FnOnce(&mut Settings),
+    ) -> anyhow::Result<()> {
+        let mut next = settings.clone();
+        edit(&mut next);
+        self.save(&next)?;
+        *settings = next;
+        Ok(())
+    }
+
     fn write_settings(&self, settings: &Settings) -> anyhow::Result<()> {
         let serialized = serde_json::to_string_pretty(settings)?;
         write_atomic(&self.path, format!("{serialized}\n").as_bytes())
@@ -153,6 +166,21 @@ mod tests {
         let error = store.save(&Settings::default()).unwrap_err();
         assert!(error.to_string().contains("配置目录被文件占用"));
         assert!(error.downcast_ref::<std::io::Error>().is_some());
+    }
+
+    #[test]
+    fn write_failure_keeps_the_previous_live_preferences() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::at(file.path().join("config.json"));
+        let mut settings = Settings::default();
+        let initial = settings.clone();
+        let result = store.update(&mut settings, |next| {
+            next.clipboard_monitor = !next.clipboard_monitor;
+            next.parallel_translation = !next.parallel_translation;
+            next.actions.clear();
+        });
+        assert!(result.is_err());
+        assert_eq!(settings, initial);
     }
 
     #[test]

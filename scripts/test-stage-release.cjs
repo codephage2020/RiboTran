@@ -29,6 +29,7 @@ function fixture(t, mode = 'preview') {
     fs.writeFileSync(name, data);
   };
   write(path.join(root, 'build', site), 'offline site');
+  write(path.join(root, 'build', site + '.sha256'), hash('offline site') + '  ' + site + '\n');
   function receipt(win, names) {
     const folder = win ? 'release-aaaaaaaa-64990f20-b61f-4263-996e-cd126d85971a' : 'release-0.1.0-aaaaaaaa.XYZ123';
     const dir = path.join(root, win ? '' : 'Library', 'RiboTran-CI', 'artifacts', folder);
@@ -38,6 +39,7 @@ function fixture(t, mode = 'preview') {
       const name = mode === 'preview' && file !== browser ? file.replace(/\.[^.]+$/, '-local$&') : file;
       write(path.join(dir, name), name);
       files[name] = hash(name);
+      write(path.join(dir, name + '.sha256'), (win ? files[name].toUpperCase() : files[name]) + '  ' + name + '\n');
     }
     return {folder, sha, mode, files};
   }
@@ -64,6 +66,7 @@ function fixture(t, mode = 'preview') {
       if (name === state.fail) throw Object.assign(new Error('interrupted'), {status: 502});
       state.uploads.set(name, data);
       state.drafts[0].assets.push({name, state: 'uploaded', size: data.length, digest: 'sha256:' + hash(data)});
+      state.afterUpload?.(state.drafts[0], name);
       if (name === state.lost) throw new Error('response lost');
     },
     updateRelease: async params => {
@@ -173,7 +176,9 @@ test('reject visibility changes, other actors, a moved main, existing tags and i
     f => {f.context.ref = 'refs/heads/other';}, f => {f.windows.sha = 'b'.repeat(40);},
     f => {f.windows.mode = 'preview';}, f => {f.mac.version = '0.2.0';},
     f => {f.mac.files.extra = hash('extra');}, f => {f.mac.files[dmg] = hash('tampered');},
-    f => {f.mac.folder = '../other';}
+    f => {f.mac.folder = '../other';}, f => {f.windows.folder = '../other';},
+    f => {f.windows.folder = f.windows.folder.replace('aaaaaaaa', 'bbbbbbbb');},
+    f => {f.mac.folder = f.mac.folder.replace('0.1.0', '0.2.0');}
   ]) {
     const f = fixture(t, 'draft');
     change(f);
@@ -194,4 +199,52 @@ test('stop on a modified draft, checksum mismatch or missing upload before sendi
     await assert.rejects(run(true), {code: 'ERR_ASSERTION'});
     assert.equal(state.uploads.size, 1);
   }
+});
+
+test('verify native checksum files on both runners and the preview sidecar before uploading', async t => {
+  for (const name of [site, dmg, browser, exe]) {
+    const {state, run, env, mac, windows} = fixture(t, name === site ? 'preview' : 'draft');
+    if (name === exe) await run();
+    const dir = name === site ? path.join(env.GITHUB_WORKSPACE, 'build') :
+      path.join(env.HOME, name === exe ? '' : 'Library', 'RiboTran-CI', 'artifacts',
+        name === exe ? windows.folder : mac.folder);
+    fs.writeFileSync(path.join(dir, name + '.sha256'), hash(name) + '  wrong-file\n');
+    await assert.rejects(run(name === exe), /Local checksum changed/);
+    assert.equal(state.uploads.size, name === exe ? 4 : 0);
+  }
+});
+
+test('recheck the draft, main and tag between individual asset uploads', async t => {
+  for (const change of [
+    (s, d) => {d.draft = false;}, (s, d) => {d.body = 'edited during upload';},
+    (s, d) => {d.target_commitish = 'b'.repeat(40);}, s => {s.head = 'b'.repeat(40);},
+    s => {s.tag = true;}, (s, d) => {d.assets[0].state = 'starter';}
+  ]) {
+    const {state, run} = fixture(t, 'draft');
+    state.afterUpload = draft => change(state, draft);
+    await assert.rejects(run());
+    assert.deepEqual([...state.uploads.keys()], [dmg]);
+  }
+});
+
+test('never repair externally removed files on a finalized draft', async t => {
+  const {state, run} = fixture(t, 'draft');
+  await run();
+  await run(true);
+  await run();
+  await run(true);
+  assert.equal(state.uploads.size, 6);
+  state.drafts[0].assets.pop();
+  await assert.rejects(run(true), /Previously verified draft lost an asset/);
+  assert.equal(state.drafts[0].assets.length, 5);
+});
+
+test('stop if the commit moves during the final upload and retain the pending title', async t => {
+  const {state, run} = fixture(t, 'draft');
+  await run();
+  state.afterUpload = (_, name) => {if (name === exe + '.sha256') state.head = 'b'.repeat(40);};
+  await assert.rejects(run(true), /main advanced/);
+  assert.equal(state.uploads.size, 6);
+  assert(state.drafts[0].draft && state.drafts[0].prerelease);
+  assert.match(state.drafts[0].name, /待签名与校验/);
 });

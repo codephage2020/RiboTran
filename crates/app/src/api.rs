@@ -2,13 +2,15 @@
 //! Requests select service IDs, never endpoints, credentials, paths or UI operations.
 
 use std::io::Cursor;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ribotran_core::batch::BatchRequest;
 use ribotran_core::config::{
     MODEL_SERVICE, ModelAuthentication, ModelConfig, Settings, TRANSLATE_ID,
 };
+use ribotran_core::glossary::Matcher;
 use ribotran_core::keychain::{self, ServiceSecrets};
 use ribotran_core::language::{self, Lang};
 use ribotran_core::prompt::ProcessingRequest;
@@ -54,6 +56,9 @@ impl Access {
 /// directly so they never trigger Keychain UI work on a background thread.
 #[derive(Clone)]
 pub(crate) struct HttpCredentials {
+    // One flag per live listener policy, shared by all its workers. Replacing
+    // the policy also stops subsequent calls in a running multi-step request.
+    cancel: Arc<AtomicBool>,
     access: CredentialAccess,
     issues: CredentialIssues,
     model: ModelConfig,
@@ -71,6 +76,7 @@ impl HttpCredentials {
         secrets: &ServiceSecrets,
     ) -> Self {
         Self {
+            cancel: Arc::default(),
             access,
             issues: issues.clone(),
             model: settings.model.clone(),
@@ -80,7 +86,19 @@ impl HttpCredentials {
         }
     }
 
+    pub(crate) fn revoke(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("开放服务设置已更改，请重新发起请求。".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn model_key<'a>(&'a self, settings: &Settings) -> Result<&'a str, String> {
+        self.ensure_current()?;
         let model = &settings.model;
         if model.resolved_auth() == ModelAuthentication::None || !model.is_complete(true) {
             return Ok("");
@@ -107,6 +125,7 @@ impl HttpCredentials {
         kind: ServiceKind,
         id: &str,
     ) -> Result<ServiceSecrets, String> {
+        self.ensure_current()?;
         if !service_uses_secrets(settings, kind, id) {
             return Ok(ServiceSecrets::new());
         }
@@ -164,7 +183,7 @@ impl Tool {
     /// settings + credential snapshot and never grant a write capability.
     pub(crate) fn verify_default(
         self,
-        settings: Settings,
+        mut settings: Settings,
         credentials: &HttpCredentials,
         allow_remote: bool,
     ) -> Result<String, String> {
@@ -174,6 +193,9 @@ impl Tool {
         ) {
             return Err("请选择一项只读服务。".into());
         }
+        // Test the configured engine, even if the sample is a saved local term.
+        settings.glossary.clear();
+        settings.english_spelling = Default::default();
         let mut args = self.local_example(&settings);
         let fields = args.as_object_mut().expect("examples are objects");
         fields.remove("service");
@@ -200,8 +222,19 @@ impl Tool {
 
     /// Validate both service selections before reading a file or opening a screenshot picker.
     /// The native OCR engine also supports formats beyond the wire protocol.
-    pub fn call_with_image(self, args: Value, read: ImageSource<'_>) -> Result<Output, String> {
-        self.run(self.settings()?, args, Access::default(), Some(read))
+    pub(crate) fn call_with_image(
+        self,
+        args: Value,
+        credentials: Option<&HttpCredentials>,
+        read: ImageSource<'_>,
+    ) -> Result<Output, String> {
+        self.run_with_credentials(
+            self.settings()?,
+            args,
+            Access::default(),
+            Some(read),
+            credentials,
+        )
     }
 
     fn run(
@@ -222,6 +255,9 @@ impl Tool {
         image: Option<ImageSource<'_>>,
         credentials: Option<&HttpCredentials>,
     ) -> Result<Output, String> {
+        if let Some(credentials) = credentials {
+            credentials.ensure_current()?;
+        }
         let fields = args.as_object().ok_or("请传入 JSON 对象。")?;
         if fields
             .keys()
@@ -243,7 +279,7 @@ impl Tool {
                 "instruction" if value.as_str().is_some_and(|s| s.chars().count() > 2000) => {
                     return Err("改写要求最多 2000 个字符。".into());
                 }
-                "result" | "draft"
+                "result" | "draft" | "source"
                     if value
                         .as_str()
                         .is_some_and(|s| s.chars().count() > self.text_limit()) =>
@@ -255,7 +291,7 @@ impl Tool {
             }
         }
         let field = |name: &str| args[name].as_str().map(str::trim);
-        let local_only = access.local_only || args["local_only"] == true;
+        let local_only = settings.local_only || access.local_only || args["local_only"] == true;
         let service = field("service");
         let text = || {
             let text = field("text").ok_or("text 不能为空")?;
@@ -278,10 +314,15 @@ impl Tool {
                 Ok(Output::Data(data))
             }
             Self::Detect => Ok(Output::Data(operations::detect(&settings, text()?))),
-            Self::Lookup => {
-                operations::lookup(&mut settings, text()?, field("to"), service, local_only)
-                    .map(Output::Data)
-            }
+            Self::Lookup => operations::lookup(
+                &mut settings,
+                text()?,
+                field("to"),
+                service,
+                local_only,
+                credentials,
+            )
+            .map(Output::Data),
             Self::Compare => operations::compare(
                 &settings,
                 text()?,
@@ -295,10 +336,6 @@ impl Tool {
             Self::Action | Self::Explain | Self::Reply | Self::Rewrite => {
                 operations::write(self, settings, text()?, &args, local_only, credentials)
                     .map(Output::Data)
-            }
-            Self::Document => {
-                select(&mut settings, ServiceKind::Translate, service, local_only)?;
-                operations::document(&settings, &args, credentials).map(Output::Data)
             }
             Self::Card => operations::card(text()?, field("result").ok_or("请提供 result 译文。")?)
                 .map(Output::Png),
@@ -314,8 +351,16 @@ impl Tool {
                 )
                 .map(Output::Data)
             }
-            Self::Translate | Self::Batch => {
-                select(&mut settings, ServiceKind::Translate, service, local_only)?;
+            Self::Translate | Self::Batch | Self::Document => {
+                // Check explicitly named services even for an exact local match.
+                // Defer the default until at least one passage needs an engine.
+                settings.local_only = local_only;
+                if service.is_some() || settings.glossary.is_empty() {
+                    select(&mut settings, ServiceKind::Translate, service, local_only)?;
+                }
+                if self == Self::Document {
+                    return operations::document(&settings, &args, credentials).map(Output::Data);
+                }
                 let data = if self == Self::Batch {
                     translate_many(&settings, &args["texts"], field("to"), credentials)?
                 } else {
@@ -352,6 +397,11 @@ impl Tool {
                     Some(read) => read()?,
                     None => decode_image(field("image_base64").ok_or("请提供 image_base64。")?)?,
                 };
+                // The picker may stay open while the user changes the processing
+                // policy or stops HTTP. Discard the bytes before initializing OCR.
+                if let Some(credentials) = credentials {
+                    credentials.ensure_current()?;
+                }
                 let data = ocr(
                     &settings,
                     &image,
@@ -400,13 +450,12 @@ fn selectable(settings: &Settings, kind: ServiceKind, id: &str) -> bool {
         })
 }
 
-fn select(
-    settings: &mut Settings,
+fn validate_service(
+    settings: &Settings,
     kind: ServiceKind,
-    id: Option<&str>,
+    id: &str,
     local_only: bool,
 ) -> Result<(), String> {
-    let id = id.unwrap_or_else(|| selected(settings, kind));
     if !selectable(settings, kind, id) {
         return Err(format!("请从 services 列表选择{}服务。", kind.title()));
     }
@@ -420,6 +469,26 @@ fn select(
     if local_only && !is_local(settings, kind, id) {
         return Err(format!("仅限本机处理，请指定本机{}服务。", kind.title()));
     }
+    Ok(())
+}
+
+fn validate_translator(settings: &Settings) -> Result<(), String> {
+    validate_service(
+        settings,
+        ServiceKind::Translate,
+        &settings.translate_service,
+        settings.local_only,
+    )
+}
+
+fn select(
+    settings: &mut Settings,
+    kind: ServiceKind,
+    id: Option<&str>,
+    local_only: bool,
+) -> Result<(), String> {
+    let id = id.unwrap_or_else(|| selected(settings, kind));
+    validate_service(settings, kind, id, local_only)?;
     let id = id.to_owned();
     match kind {
         ServiceKind::Translate => settings.translate_service = id,
@@ -574,9 +643,19 @@ pub fn recognize_image(
     secrets: &ServiceSecrets,
     image: &[u8],
     target: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<RecognizeResult, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("识别已停止。".into());
+    }
     let def = service::definition(ServiceKind::Recognize, &settings.recognize_service)
         .ok_or("请在设置中选择识别服务。")?;
+    if !settings.permits_service(ServiceKind::Recognize, def.id) {
+        return Err("仅限本机处理，请选择本机识别服务。".into());
+    }
+    if settings.local_only && def.id == "rapid" {
+        ribotran_core::rapid::prepare(false).map_err(|e| e.explanation())?;
+    }
     let mut entry = settings.service_entry(ServiceKind::Recognize, def.id);
     let lang = Lang::from_name(&settings.request_languages().0).unwrap_or(Lang::ZhCn);
     let target = target.map(target_language).transpose()?;
@@ -588,19 +667,24 @@ pub fn recognize_image(
             language::service_code(provider, target).ok_or("图片翻译服务不支持该目标语言。")?;
         entry.options.insert("to".into(), code.into());
     }
-    let result = recognize::recognize(
+    let result = recognize::recognize_with_cancel(
         def,
         &entry,
         secrets,
         image,
         lang,
         target.unwrap_or(Lang::ZhCn),
+        cancel,
     )
     .map_err(|err| err.explanation())?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("识别已停止。".into());
+    }
     let mut result = match result {
         Some(result) => result,
         None => RecognizeResult {
-            text: crate::platform::ocr::recognize_bytes(image).map_err(|err| err.to_string())?,
+            text: crate::platform::ocr::recognize_bytes_with_cancel(image, cancel)
+                .map_err(|err| err.to_string())?,
             source: None,
         },
     };
@@ -618,16 +702,19 @@ fn ocr(
     local_only: bool,
     credentials: Option<&HttpCredentials>,
 ) -> Result<String, String> {
-    if local_only && settings.recognize_service == "rapid" {
-        ribotran_core::rapid::prepare(false).map_err(|e| e.explanation())?;
-    }
     let secrets = service_secrets(
         settings,
         ServiceKind::Recognize,
         &settings.recognize_service,
         credentials,
     )?;
-    let result = recognize_image(settings, &secrets, image, to)?;
+    if local_only && !settings.local_only && settings.recognize_service == "rapid" {
+        ribotran_core::rapid::prepare(false).map_err(|e| e.explanation())?;
+    }
+    let result = recognize_image(settings, &secrets, image, to, &request_cancel(credentials))?;
+    if let Some(credentials) = credentials {
+        credentials.ensure_current()?;
+    }
     if settings.recognize_service == "qrcode" && !translate && !result.text.is_empty() {
         return Ok(result.text);
     }
@@ -655,14 +742,23 @@ fn synthesize(
         _ => tts::speech_language(text, &settings.my_language, &settings.foreign_language),
     };
     let secrets = service_secrets(settings, ServiceKind::Tts, def.id, credentials)?;
-    if let Some(audio) =
-        tts::synthesize(def, &entry, &secrets, text, &language).map_err(|e| e.explanation())?
-    {
+    let cancel = request_cancel(credentials);
+    let audio = tts::synthesize_with_cancel(def, &entry, &secrets, text, &language, &cancel)
+        .map_err(|e| e.explanation())?;
+    if let Some(credentials) = credentials {
+        credentials.ensure_current()?;
+    }
+    if let Some(audio) = audio {
         return Ok(audio);
     }
     let dir = tempfile::tempdir().map_err(|_| "无法创建临时音频目录。")?;
     let path = dir.path().join("speech.wav");
-    crate::platform::speech::render_wav(text, &tts::voice_tag(&language), &path)?;
+    crate::platform::speech::render_wav_with_cancel(
+        text,
+        &tts::voice_tag(&language),
+        &path,
+        &cancel,
+    )?;
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 32 * 1024 * 1024) {
         return Err("音频过长，请分段朗读。".into());
     }
@@ -682,6 +778,10 @@ pub(crate) fn service_uses_secrets(settings: &Settings, kind: ServiceKind, id: &
             && !(id == "deepl"
                 && settings.service_entry(kind, id).option(def, "type").trim() == "deeplx")
     })
+}
+
+pub(crate) fn request_cancel(credentials: Option<&HttpCredentials>) -> Arc<AtomicBool> {
+    credentials.map(|c| c.cancel.clone()).unwrap_or_default()
 }
 
 fn service_secrets(
@@ -739,6 +839,24 @@ fn translate_many(
     translate_passages(settings, texts, to, credentials).map(|(_, output)| json!(output))
 }
 
+/// Choose one direction for a document or web batch from its opening prose.
+/// Literal URLs and code should not outweigh the first readable paragraphs.
+pub(crate) fn passages_target(settings: &Settings, texts: &[String]) -> String {
+    let (my_language, foreign_language) = settings.request_languages();
+    let sample = texts
+        .iter()
+        .filter(|text| !text.trim().is_empty() && !terminology::is_literal(text))
+        .take(8)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if language::is_my_language(&sample, &my_language) {
+        foreign_language
+    } else {
+        my_language
+    }
+}
+
 fn translate_passages(
     settings: &Settings,
     texts: Vec<String>,
@@ -751,21 +869,9 @@ fn translate_passages(
     if texts.iter().any(|text| text.chars().count() > MAX_TEXT) {
         return Err(format!("每段最多 {MAX_TEXT} 个字符。"));
     }
-    let (my_language, foreign_language) = settings.request_languages();
-    let target = to.map(str::to_owned).unwrap_or_else(|| {
-        let sample = texts
-            .iter()
-            .filter(|text| !text.trim().is_empty())
-            .take(8)
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if language::is_my_language(&sample, &my_language) {
-            foreign_language.clone()
-        } else {
-            my_language.clone()
-        }
-    });
+    let target = to
+        .map(str::to_owned)
+        .unwrap_or_else(|| passages_target(settings, &texts));
 
     target_language(&target)?;
     let mut output = texts;
@@ -781,36 +887,53 @@ fn translate_passages(
         return Ok((target, output));
     }
 
-    let (api_key, secrets) = if settings.translate_service == MODEL_SERVICE {
-        (model_key(settings, credentials)?, ServiceSecrets::new())
-    } else {
-        (
-            String::new(),
-            service_secrets(
-                settings,
-                ServiceKind::Translate,
-                &settings.translate_service,
-                credentials,
-            )?,
-        )
-    };
-    let cancel = AtomicBool::new(false);
-    let batch_request = BatchRequest {
+    let cancel = request_cancel(credentials);
+    if let Some(credentials) = credentials {
+        credentials.ensure_current()?;
+    }
+    crate::glossary::translate_with_terms(
+        &pending,
         settings,
-        api_key: &api_key,
-        secrets: &secrets,
-        target: &target,
-        cancel: &cancel,
-    };
-    crate::local_ai::translate_batch(&pending, &batch_request, &mut |start, values| {
-        for (offset, value) in values.into_iter().enumerate() {
-            if let Some(&place) = places.get(start + offset)
-                && let Some(slot) = output.get_mut(place)
-            {
-                *slot = value;
+        &target,
+        |texts, receive| {
+            use ribotran_core::batch::BatchError;
+            validate_translator(settings).map_err(BatchError::Message)?;
+            let (api_key, secrets) = if settings.translate_service == MODEL_SERVICE {
+                (
+                    model_key(settings, credentials).map_err(BatchError::Message)?,
+                    ServiceSecrets::new(),
+                )
+            } else {
+                (
+                    String::new(),
+                    service_secrets(
+                        settings,
+                        ServiceKind::Translate,
+                        &settings.translate_service,
+                        credentials,
+                    )
+                    .map_err(BatchError::Message)?,
+                )
+            };
+            let request = BatchRequest {
+                settings,
+                api_key: &api_key,
+                secrets: &secrets,
+                target: &target,
+                cancel: &cancel,
+            };
+            crate::local_ai::translate_batch(texts, &request, receive)
+        },
+        &mut |start, values| {
+            for (offset, value) in values.into_iter().enumerate() {
+                if let Some(&place) = places.get(start + offset)
+                    && let Some(slot) = output.get_mut(place)
+                {
+                    *slot = value;
+                }
             }
-        }
-    })
+        },
+    )
     .map_err(|e| e.to_string())?;
     Ok((target, output))
 }
@@ -883,10 +1006,35 @@ fn translate_text_with_credentials(
         Lang::ZhCn
     });
 
-    if settings.translate_service == MODEL_SERVICE {
-        let pair = model_language_pair(source, to, &my_language, &foreign_language);
-        return model_translate(settings, text, target_name, pair, credentials);
+    let plan = Matcher::new(&settings.glossary, target).prepare(text);
+    if let Some(value) = plan.as_ref().and_then(|p| p.local()) {
+        return Ok(value);
     }
+    validate_translator(settings)?;
+    let input = plan.as_ref().map_or(text, |p| p.masked.as_str());
+    let answer = if settings.translate_service == MODEL_SERVICE {
+        let pair = model_language_pair(source, to, &my_language, &foreign_language);
+        model_translate(settings, input, target_name, pair, credentials)?
+    } else {
+        service_translate(settings, input, source, target, credentials)?
+    };
+    let answer = settings
+        .english_spelling
+        .for_target(Some(target))
+        .apply(answer);
+    match plan {
+        Some(terms) => terms.restore(&answer),
+        None => Ok(answer),
+    }
+}
+
+fn service_translate(
+    settings: &Settings,
+    text: &str,
+    source: Lang,
+    target: Lang,
+    credentials: Option<&HttpCredentials>,
+) -> Result<String, String> {
     let definition = settings
         .translate_service_definition()
         .ok_or_else(|| "没有配置翻译服务".to_string())?;
@@ -895,7 +1043,7 @@ fn translate_text_with_credentials(
     }
     let entry = settings.service_entry(ServiceKind::Translate, definition.id);
     let secrets = service_secrets(settings, ServiceKind::Translate, definition.id, credentials)?;
-    let result = translate::translate_with_prompt(
+    let result = translate::translate_with_cancel(
         definition,
         &entry,
         &secrets,
@@ -903,6 +1051,7 @@ fn translate_text_with_credentials(
         source,
         target,
         settings.custom_translation_prompt(),
+        &request_cancel(credentials),
     )
     .map_err(|error| error.explanation())?;
     if let Some(image) = result.image {
@@ -946,12 +1095,12 @@ fn model_translate(
             text,
             target,
             &settings.prompt_for(TRANSLATE_ID),
-            &AtomicBool::new(false),
+            &request_cancel(credentials),
             |_| {},
         );
     }
     let request = ProcessingRequest::panel(text.to_string(), TRANSLATE_ID.to_string(), my, foreign);
-    let cancel = AtomicBool::new(false);
+    let cancel = request_cancel(credentials);
     let mut reply = String::new();
     provider::send_recovering_length(&request, settings, &api_key, &cancel, &mut |delta| {
         reply.push_str(delta)
@@ -968,6 +1117,165 @@ fn model_translate(
 mod tests {
     use super::*;
     use ribotran_core::ServiceEntry;
+
+    #[test]
+    fn switching_policy_while_picking_a_screenshot_discards_it_before_ocr() {
+        for tool in [Tool::Ocr, Tool::OcrTranslate] {
+            let settings = Settings {
+                recognize_service: "system".into(),
+                translate_service: "ecdict".into(),
+                ..Settings::default()
+            };
+            let credentials = HttpCredentials::new(
+                CredentialAccess::Ready,
+                &CredentialIssues::default(),
+                &settings,
+                "",
+                &ServiceSecrets::new(),
+            );
+            let result = tool.run_with_credentials(
+                settings,
+                json!({}),
+                Access::default(),
+                Some(&|| {
+                    credentials.revoke();
+                    Ok(b"discard this selection".to_vec())
+                }),
+                Some(&credentials),
+            );
+            assert!(credentials.ensure_current().is_err());
+            assert_eq!(result.err(), credentials.ensure_current().err());
+        }
+    }
+
+    #[test]
+    fn policy_cancellation_reaches_image_speech_and_lookup_routes() {
+        let mut settings = Settings {
+            recognize_service: "qrcode".into(),
+            tts_service: "lingva".into(),
+            translate_service: "ecdict".into(),
+            ..Settings::default()
+        };
+        let secrets = ServiceSecrets::new();
+        let credentials = HttpCredentials::new(
+            CredentialAccess::Ready,
+            &CredentialIssues::default(),
+            &settings,
+            "",
+            &secrets,
+        );
+        let current = Some(&credentials);
+        let cancel = request_cancel(current);
+        assert!(!cancel.load(Ordering::Acquire));
+        credentials.revoke();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(
+            recognize_image(&settings, &secrets, b"image", None, &cancel)
+                .is_err_and(|message| message.contains("已停止"))
+        );
+        let changed = |message: String| message.contains("已更改");
+        assert!(ocr(&settings, b"image", true, Some("zh"), true, current).is_err_and(changed));
+        assert!(synthesize(&settings, "hello", Some("en"), current).is_err_and(changed));
+        assert!(
+            service_translate(&settings, "hello", Lang::En, Lang::ZhCn, current)
+                .is_err_and(changed)
+        );
+        assert!(
+            operations::lookup(&mut settings, "hello", None, Some("ecdict"), true, current)
+                .is_err_and(changed)
+        );
+    }
+
+    #[test]
+    fn local_terms_cover_auto_source_batches_and_rich_documents_before_service_checks() {
+        let mut settings = configured();
+        settings.glossary = ribotran_core::glossary::parse("CloudLark = 云雀", "zh").unwrap();
+        for (global, access) in [(false, Access::LOCAL), (true, Access::default())] {
+            settings.local_only = global;
+            let run = |tool: Tool, args: Value| tool.run(settings.clone(), args, access, None);
+            let data = |tool, args| match run(tool, args).unwrap() {
+                Output::Data(data) => data,
+                _ => panic!("expected data"),
+            };
+            assert_eq!(
+                data(
+                    Tool::Translate,
+                    json!({"text":"CloudLark","from":"auto","to":"zh"})
+                ),
+                "云雀"
+            );
+            assert_eq!(
+                data(
+                    Tool::Batch,
+                    json!({"texts":["CloudLark","","CloudLark!"],"to":"zh"})
+                ),
+                json!(["云雀", "", "云雀!"])
+            );
+            let doc = data(
+                Tool::Document,
+                json!({"format":"md","content":"# CloudLark\n","to":"zh"}),
+            );
+            assert_eq!(doc["content"], "# 云雀\n");
+            for (tool, args) in [
+                (
+                    Tool::Batch,
+                    json!({"texts":["CloudLark","I need CloudLark"],"to":"zh"}),
+                ),
+                (
+                    Tool::Batch,
+                    json!({"texts":["CloudLark"],"service":"google","to":"zh"}),
+                ),
+                (
+                    Tool::Document,
+                    json!({"format":"md","content":"# CloudLark\n\nGood morning","to":"zh"}),
+                ),
+            ] {
+                assert!(run(tool, args).unwrap_err().contains("仅限本机"));
+            }
+            assert!(
+                run(
+                    Tool::Translate,
+                    json!({"text":"CloudLark","from":"unknown","to":"zh"})
+                )
+                .unwrap_err()
+                .contains("源语言")
+            );
+        }
+    }
+
+    #[test]
+    fn local_terminology_has_precedence_over_an_unavailable_default() {
+        let mut s = configured();
+        s.local_only = true;
+        s.glossary = ribotran_core::glossary::parse("release = 发布批次", "zh").unwrap();
+        let args = json!({"text":"release","to":"zh"});
+        let Output::Data(value) = Tool::Translate
+            .run(s.clone(), args.clone(), Access::LOCAL, None)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(value, "发布批次");
+        let Output::Data(value) = Tool::Lookup
+            .run(s.clone(), args, Access::LOCAL, None)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(value["service"], "glossary");
+        assert_eq!(value["text"], "发布批次");
+        for args in [
+            json!({"text":"release","to":"zh","service":"google"}),
+            json!({"text":"release","to":"ja"}),
+            json!({"text":"release now","to":"zh"}),
+        ] {
+            assert!(
+                Tool::Translate
+                    .run(s.clone(), args, Access::LOCAL, None)
+                    .is_err()
+            );
+        }
+    }
 
     fn configured() -> Settings {
         let mut settings = Settings {
@@ -996,6 +1304,47 @@ mod tests {
     }
 
     #[test]
+    fn profile_privacy_cannot_be_weakened_by_a_caller() {
+        let mut settings = configured();
+        settings.local_only = true;
+        let access = Access {
+            local_only: false,
+            allow_collection: true,
+        };
+        for (tool, args) in [
+            (
+                Tool::Translate,
+                json!({"text":"hi","service":"google","local_only":false}),
+            ),
+            (Tool::Batch, json!({"texts":["hi"],"service":"google"})),
+            (Tool::Document, json!({"text":"hi","service":"model"})),
+            (
+                Tool::Compare,
+                json!({"text":"hi","services":["google","model"]}),
+            ),
+            (Tool::Tts, json!({"text":"hi","service":"google"})),
+            (Tool::Action, json!({"text":"hi","service":"model"})),
+            (
+                Tool::Collect,
+                json!({"text":"hi","result":"你好","save":true}),
+            ),
+        ] {
+            assert!(
+                tool.run(settings.clone(), args, access, None).is_err(),
+                "{tool:?}"
+            );
+        }
+        let Output::Data(catalog) = Tool::Services
+            .run(settings, json!({"local_only":false}), access, None)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(catalog["local_only"], true);
+        assert_eq!(catalog["can_collect"], false);
+    }
+
+    #[test]
     fn local_detection_lookup_and_drafting_have_structured_results() {
         let result = local_data(
             Tool::Detect,
@@ -1014,6 +1363,33 @@ mod tests {
         );
         assert_eq!(draft["text"], "Could you share a few more details?");
         assert_eq!(draft["service"], "preset");
+    }
+
+    #[test]
+    fn reply_context_is_bounded_and_specific_to_replies() {
+        let schema = Tool::Reply.schema();
+        assert_eq!(
+            schema["properties"]["source"]["maxLength"],
+            Tool::Reply.text_limit()
+        );
+        for value in [
+            json!(" "),
+            json!(false),
+            json!("信".repeat(Tool::Reply.text_limit() + 1)),
+        ] {
+            let args = json!({"text":"accept","to":"en","source":value});
+            assert!(
+                Tool::Reply
+                    .run(Settings::default(), args, Access::LOCAL, None)
+                    .is_err()
+            );
+        }
+        let args = json!({"text":"test","source":"unrelated"});
+        assert!(
+            Tool::Rewrite
+                .run(Settings::default(), args, Access::LOCAL, None)
+                .is_err()
+        );
     }
 
     #[test]

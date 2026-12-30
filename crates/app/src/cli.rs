@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Args, Parser, Subcommand};
 use ribotran_core::keychain;
-use ribotran_core::provider::{self, CheckRecord, SecretRedactor};
+use ribotran_core::provider::{self, CheckRecord};
 use ribotran_core::store::Store;
 use serde_json::{Value, json};
 
@@ -164,6 +164,9 @@ pub enum Command {
     Reply {
         #[command(flatten)]
         input: TextInput,
+        /// Incoming message for context. Only on-device writing engines receive it.
+        #[arg(long)]
+        source: Option<String>,
         #[arg(long)]
         to: Option<String>,
     },
@@ -231,6 +234,7 @@ pub enum Command {
         /// Mark the result the way the panel does after a failure or a stop.
         #[arg(long, value_name = "interrupted|stopped")]
         incomplete: Option<String>,
+        /// New PNG path. Existing files are preserved.
         #[arg(long, default_value = DEFAULT_CARD_PATH)]
         out: PathBuf,
     },
@@ -361,9 +365,12 @@ fn run(cli: Cli) -> i32 {
             input.args(json!({"style":style,"instruction":instruction,"to":to})),
             None,
         ),
-        Command::Reply { input, to } => {
-            service_command(cli.json, Tool::Reply, input.args(json!({"to":to})), None)
-        }
+        Command::Reply { input, source, to } => service_command(
+            cli.json,
+            Tool::Reply,
+            input.args(json!({"to":to,"source":source})),
+            None,
+        ),
         Command::Document {
             path,
             out,
@@ -515,12 +522,16 @@ fn card(
         }
         None => None,
     };
+    let destination = match output_file(out) {
+        Ok(file) => file,
+        Err(error) => return fail(format!("{error} 请用 --out 指定新的 PNG 路径。"), EXIT_IO),
+    };
     let cjk = ribotran_core::language::typography(result)
         == Some(ribotran_core::language::Language::Chinese);
     match crate::platform::share_card::render(source, result, incomplete, cjk) {
         Ok(card) => {
-            if let Err(error) = std::fs::write(out, &card.png) {
-                return fail(format!("无法写入 {}：{error}", out.display()), EXIT_IO);
+            if let Err(error) = save_output(destination, out, &card.png) {
+                return fail(error, EXIT_IO);
             }
             if as_json {
                 print_json(
@@ -743,7 +754,7 @@ fn service_command(as_json: bool, tool: Tool, mut args: Value, path: Option<&Pat
     };
     let outcome = if matches!(tool, Tool::Ocr | Tool::OcrTranslate | Tool::Qr) {
         let path = path.expect("OCR input path");
-        tool.call_with_image(args, &|| {
+        tool.call_with_image(args, None, &|| {
             if !path.is_file() {
                 return Err("请提供可读取的图片文件。".into());
             }
@@ -859,6 +870,17 @@ fn check(as_json: bool, verbose: bool) -> i32 {
             return EXIT_CONFIG;
         }
     };
+    if settings.local_only {
+        let reason = "仅限本机处理，已暂停自选模型。";
+        if as_json {
+            return print_json(
+                &json!({"ok":false, "reason":reason, "elapsed_ms":0, "status":null}),
+                EXIT_CHECK,
+            );
+        }
+        eprintln!("{reason}");
+        return EXIT_CHECK;
+    }
     let api_key = match keychain::load_model_key(&settings.model) {
         Ok(key) => key.unwrap_or_default(),
         Err(error) => {
@@ -874,7 +896,9 @@ fn check(as_json: bool, verbose: bool) -> i32 {
         checked_at: now_string(),
         reason: report.error.as_ref().map(|error| error.reason()),
     };
-    let _ = store.save_check_record(&record);
+    if store.save_check_record(&record).is_err() {
+        eprintln!("无法保存检查结果，请检查配置目录的写入权限。");
+    }
 
     if as_json {
         let mut object = json!({
@@ -887,12 +911,6 @@ fn check(as_json: bool, verbose: bool) -> i32 {
             "reason": report.error.as_ref().map(|error| error.reason()),
         });
         if verbose && let Some(map) = object.as_object_mut() {
-            let redactor = SecretRedactor::new(&api_key);
-            let redacted_body = report.body.as_ref().map(|body| {
-                let raw = serde_json::to_string(body).unwrap_or_default();
-                let clean = redactor.redact(&raw);
-                serde_json::from_str::<Value>(&clean).unwrap_or_else(|_| Value::String(clean))
-            });
             map.insert(
                 "request".to_string(),
                 json!({
@@ -903,12 +921,12 @@ fn check(as_json: bool, verbose: bool) -> i32 {
                         .iter()
                         .map(|header| (header.name.clone(), Value::String(header.value.clone())))
                         .collect::<serde_json::Map<String, Value>>(),
-                    "body": redacted_body,
+                    "body": report.body,
                 }),
             );
             map.insert(
                 "transcript".to_string(),
-                Value::String(redactor.redact(&report.transcript)),
+                Value::String(report.transcript.clone()),
             );
             if let Some(text) = report
                 .error
@@ -946,8 +964,7 @@ fn check(as_json: bool, verbose: bool) -> i32 {
                 }
             }
             if let Some(body) = &report.body {
-                let redactor = SecretRedactor::new(&api_key);
-                let text = redactor.redact(&serde_json::to_string_pretty(body).unwrap_or_default());
+                let text = serde_json::to_string_pretty(body).unwrap_or_default();
                 println!("请求体：\n{text}");
             }
             if !report.transcript.is_empty() {

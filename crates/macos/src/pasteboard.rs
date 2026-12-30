@@ -1,6 +1,7 @@
 //! The clipboard fallback: copy the selection in an application that cannot report it,
 //! then put every pasteboard item back exactly as it was.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -10,12 +11,17 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 use crate::keys;
 
+// Serialize synthetic copies and temporary writes. Copying over a staged paste
+// would restore the draft under a new sequence and orphan the user's snapshot.
+static STAGED_PASTE: Mutex<Option<isize>> = Mutex::new(None);
+
 const UTF8_TEXT: &str = "public.utf8-plain-text";
 const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 
 #[derive(Clone, Debug, Default)]
 pub struct PasteboardSnapshot {
     pub change_count: isize,
+    captured: bool,
     items: Vec<Vec<(String, Vec<u8>)>>,
 }
 
@@ -25,24 +31,42 @@ impl PasteboardSnapshot {
             let pasteboard = NSPasteboard::generalPasteboard();
             let change_count = pasteboard.changeCount();
             let mut items = Vec::new();
-            if let Some(pasteboard_items) = pasteboard.pasteboardItems() {
-                for item in pasteboard_items.iter() {
-                    let mut copies = Vec::new();
-                    for kind in item.types().iter() {
-                        if let Some(data) = item.dataForType(&kind) {
-                            copies.push((kind.to_string(), data.to_vec()));
-                        }
-                    }
-                    if !copies.is_empty() {
-                        items.push(copies);
-                    }
+            // An empty board is restorable. An access error or a missing
+            // promised representation must leave the original board intact.
+            let unavailable = || Self {
+                change_count,
+                ..Self::default()
+            };
+            let Some(pasteboard_items) = pasteboard.pasteboardItems() else {
+                return unavailable();
+            };
+            for item in pasteboard_items.iter() {
+                let mut copies = Vec::new();
+                for kind in item.types().iter() {
+                    let Some(data) = item.dataForType(&kind) else {
+                        return unavailable();
+                    };
+                    copies.push((kind.to_string(), data.to_vec()));
                 }
+                if copies.is_empty() {
+                    return unavailable();
+                }
+                items.push(copies);
             }
             Self {
                 change_count,
+                captured: pasteboard.changeCount() == change_count,
                 items,
             }
         })
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.captured
+    }
+
+    fn can_copy(&self, current: isize, staged: Option<isize>) -> bool {
+        self.is_complete() && self.change_count == current && staged != Some(current)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -57,6 +81,9 @@ impl PasteboardSnapshot {
     }
 
     fn restore_matching(&self, pasteboard: &NSPasteboard, expected: Option<isize>) -> bool {
+        if !self.captured {
+            return false;
+        }
         objc2::rc::autoreleasepool(|_| {
             let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
             for snapshot in &self.items {
@@ -64,7 +91,9 @@ impl PasteboardSnapshot {
                 for (kind, bytes) in snapshot {
                     let name = NSString::from_str(kind);
                     let data = NSData::with_bytes(bytes);
-                    item.setData_forType(&data, &name);
+                    if !item.setData_forType(&data, &name) {
+                        return false;
+                    }
                 }
                 let transient = NSString::from_str(TRANSIENT_TYPE);
                 let marker = NSData::with_bytes(&[]);
@@ -79,8 +108,9 @@ impl PasteboardSnapshot {
             if expected.is_some_and(|count| pasteboard.changeCount() != count) {
                 return false;
             }
-            pasteboard.clearContents();
-            objects.is_empty() || pasteboard.writeObjects(&array)
+            let owned = pasteboard.clearContents();
+            objects.is_empty()
+                || (pasteboard.changeCount() == owned && pasteboard.writeObjects(&array))
         })
     }
 }
@@ -104,6 +134,31 @@ pub fn write_text(text: &str) {
         let kind = NSString::from_str(UTF8_TEXT);
         pasteboard.setString_forType(&NSString::from_str(text), &kind);
     });
+}
+
+/// `None` leaves the clipboard untouched. Once we own it, return the sequence
+/// from the ownership change even on failure so the caller can roll back.
+pub fn write_text_if_unchanged(text: &str, expected: isize) -> Option<(isize, bool)> {
+    let mut staged = STAGED_PASTE.try_lock().ok()?;
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let kind = NSString::from_str(UTF8_TEXT);
+        let transient = NSString::from_str(TRANSIENT_TYPE);
+        let types = NSArray::from_slice(&[&*kind, &*transient]);
+        let marker = NSData::with_bytes(&[]);
+        let value = NSString::from_str(text);
+        if pasteboard.changeCount() != expected {
+            return None;
+        }
+        // SAFETY: Both types are supplied immediately, with no owner object.
+        let owned = unsafe { pasteboard.declareTypes_owner(&types, None) };
+        *staged = Some(owned);
+        let written = pasteboard.changeCount() == owned
+            && pasteboard.setData_forType(Some(&marker), &transient)
+            && pasteboard.changeCount() == owned
+            && pasteboard.setString_forType(&value, &kind);
+        Some((owned, written))
+    })
 }
 
 pub fn clear() {
@@ -134,8 +189,9 @@ pub fn copy_selection() -> Option<String> {
     if keys::secure_input_enabled() {
         return None;
     }
+    let staged = STAGED_PASTE.try_lock().ok()?;
     let snapshot = PasteboardSnapshot::take();
-    if change_count() != snapshot.change_count || !keys::send_command_c() {
+    if !snapshot.can_copy(change_count(), *staged) || !keys::send_command_c() {
         return None;
     }
     let deadline = Instant::now() + Duration::from_millis(50);
@@ -162,4 +218,31 @@ pub fn copy_selection() -> Option<String> {
 pub fn restore_if_unchanged(snapshot: &PasteboardSnapshot, expected_change_count: isize) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
     snapshot.restore_matching(&pasteboard, Some(expected_change_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_copy_waits_for_the_staged_paste_to_change_owner() {
+        let snapshot = PasteboardSnapshot {
+            change_count: 17,
+            captured: true,
+            ..Default::default()
+        };
+        assert!(!snapshot.can_copy(17, Some(17)));
+        assert!(!snapshot.can_copy(18, Some(17)));
+        assert!(snapshot.can_copy(17, Some(16)));
+        assert!(snapshot.can_copy(17, None));
+        assert!(!PasteboardSnapshot::default().can_copy(0, None));
+    }
+
+    #[test]
+    fn distinguishes_an_empty_clipboard_from_a_failed_capture() {
+        let mut snapshot = PasteboardSnapshot::default();
+        assert!(!snapshot.is_complete());
+        snapshot.captured = true;
+        assert!(snapshot.is_empty() && snapshot.is_complete());
+    }
 }

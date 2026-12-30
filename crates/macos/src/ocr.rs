@@ -4,6 +4,7 @@ mod layout;
 use image::GrayImage;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -31,6 +32,18 @@ pub fn recognize_text(path: &Path) -> Result<String, OcrError> {
 }
 
 pub fn recognize_bytes(bytes: &[u8]) -> Result<String, OcrError> {
+    recognize_bytes_with_cancel(bytes, &AtomicBool::new(false))
+}
+
+fn check_active(cancel: &AtomicBool) -> Result<(), OcrError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(OcrError::Failed("识别已停止。".into()));
+    }
+    Ok(())
+}
+
+pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<String, OcrError> {
+    check_active(cancel)?;
     objc2::rc::autoreleasepool(|_| {
         let pixels = layout::load_pixels(bytes);
         // Give Vision vertical context for small glyphs in a wide banner.
@@ -44,7 +57,7 @@ pub fn recognize_bytes(bytes: &[u8]) -> Result<String, OcrError> {
             &NSData::with_bytes(data),
             &NSDictionary::new(),
         );
-        recognize(handler, hints)
+        recognize(handler, hints, cancel)
     })
 }
 
@@ -71,7 +84,7 @@ pub fn warm_up() {
                 &data,
                 &NSDictionary::new(),
             );
-            *ready = read_lines(&handler, Pass::Auto, None).is_ok();
+            *ready = read_lines(&handler, Pass::Auto, None, &AtomicBool::new(false)).is_ok();
         })
     });
 }
@@ -79,15 +92,16 @@ pub fn warm_up() {
 fn recognize(
     handler: Retained<VNImageRequestHandler>,
     pixels: Option<&GrayImage>,
+    cancel: &AtomicBool,
 ) -> Result<String, OcrError> {
     let mut ready = VISION_READY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut lines = read_lines(&handler, Pass::Auto, pixels)?;
+    let mut lines = read_lines(&handler, Pass::Auto, pixels, cancel)?;
     *ready = true;
     // Automatic language detection may read a bilingual acronym-heavy label
     // entirely as Latin. Confirm it only on pages with Chinese text.
     if lines.iter().any(|l| l.text.chars().any(layout::han))
         && lines.iter().any(Line::mostly_caps)
-        && let Ok(zh) = read_lines(&handler, Pass::Chinese, pixels)
+        && let Ok(zh) = read_lines(&handler, Pass::Chinese, pixels, cancel)
     {
         for line in lines.iter_mut().filter(|l| l.mostly_caps()) {
             if let Some(other) = zh.iter().find(|r| r.bounds == line.bounds)
@@ -108,7 +122,7 @@ fn recognize(
         }
     }
     if lines.iter().any(Line::needs_retry)
-        && let Ok(retry) = read_lines(&handler, Pass::English, pixels)
+        && let Ok(retry) = read_lines(&handler, Pass::English, pixels, cancel)
     {
         refine_english(&mut lines, &retry);
     }
@@ -119,13 +133,14 @@ fn recognize(
         .filter(|l| l.needs_identifier_check())
         .take(2)
     {
-        if let Ok(result) = read_lines(&handler, Pass::Row(line.bounds), None)
+        if let Ok(result) = read_lines(&handler, Pass::Row(line.bounds), None, cancel)
             && let [candidate] = result.as_slice()
             && candidate.confidence >= line.confidence
         {
             line.check_letters(&candidate.text);
         }
     }
+    check_active(cancel)?;
     layout::arrange(&mut lines, pixels);
     Ok(lines
         .into_iter()
@@ -239,7 +254,9 @@ fn read_lines(
     handler: &VNImageRequestHandler,
     pass: Pass,
     pixels: Option<&GrayImage>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<Line>, OcrError> {
+    check_active(cancel)?;
     let request = VNRecognizeTextRequest::new();
     request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
     request.setUsesLanguageCorrection(true);
@@ -278,9 +295,10 @@ fn read_lines(
 
     let request_for_perform: Retained<VNRequest> = request.clone().into_super().into_super();
     let requests = NSArray::from_slice(&[&*request_for_perform]);
+    check_active(cancel)?;
     if let Err(error) = handler.performRequests_error(&requests) {
         if pass.retry_on_cpu(&error.domain().to_string(), error.code()) {
-            return read_lines(handler, Pass::AutoCpu, pixels);
+            return read_lines(handler, Pass::AutoCpu, pixels, cancel);
         }
         return Err(OcrError::Failed(error.localizedDescription().to_string()));
     }
@@ -290,6 +308,7 @@ fn read_lines(
     };
     let mut lines = Vec::new();
     for observation in results.iter() {
+        check_active(cancel)?;
         let candidates = observation.topCandidates(1);
         let Some(candidate) = candidates.iter().next() else {
             continue;
@@ -311,6 +330,14 @@ fn read_lines(
 mod tests {
     use super::*;
     use objc2_core_foundation::{CGPoint, CGSize};
+
+    #[test]
+    fn cancellation_precedes_decoding_and_vision_requests() {
+        assert!(
+            recognize_bytes_with_cancel(&[], &AtomicBool::new(true))
+                .is_err_and(|error| error.to_string().contains("已停止"))
+        );
+    }
 
     #[test]
     fn cold_vision_reader_can_fall_back_only_once() {

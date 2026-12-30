@@ -1,4 +1,6 @@
 //! Preserve meaning when a short segment has lost its surrounding context.
+pub mod weekdays;
+
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 use unicode_segmentation::UnicodeSegmentation;
@@ -16,6 +18,14 @@ pub fn is_literal(source: &str) -> bool {
         LazyLock::new(|| Regex::new(r"^[\p{L}_][\w\p{N}]*(?:\([^=\n]*\))?\s*=\s*\S").unwrap());
     let s = source.trim();
     if CALL.is_match(s) || !s.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    // A standalone link is already usable in every language. Keep the full
+    // path, query and fragment intact and out of translation requests.
+    if s.contains("://")
+        && !s.chars().any(char::is_whitespace)
+        && url::Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    {
         return true;
     }
     if !s.contains(['=', '·', '×']) {
@@ -264,13 +274,18 @@ pub fn context_hint(source: &str) -> &'static str {
     }
 }
 
-/// Without a time of day in the source, “at nine” must stay ambiguous.
-pub fn keep_time_ambiguity<'a>(source: &str, text: &'a str) -> Cow<'a, str> {
+/// Numeric and written hours both count as clock references in scheduling messages.
+pub fn english_hour(source: &str) -> bool {
     static HOUR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\b(?:at|by|until|around|from|before|after|past)\s+(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b"
     ).unwrap()
     });
+    HOUR.is_match(source)
+}
+
+/// Without a time of day in the source, “at nine” must stay ambiguous.
+pub fn keep_time_ambiguity<'a>(source: &str, text: &'a str) -> Cow<'a, str> {
     static PERIOD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\b(?:[ap]\.?m|morning|noon|midday|afternoon|evening|night|tonight|midnight)\b|\d\s*[ap]\.?m\b"
@@ -291,7 +306,7 @@ pub fn keep_time_ambiguity<'a>(source: &str, text: &'a str) -> Cow<'a, str> {
         && !source.contains(['早', '午', '晚', '夜', '晨', '昏'])
     {
         EN_PERIOD.replace_all(text, "$1$2")
-    } else if HOUR.is_match(source)
+    } else if english_hour(source)
         && !PERIOD.is_match(source)
         && !source.contains(['早', '午', '晚', '夜'])
     {
@@ -494,6 +509,8 @@ mod tests {
             "FLOPs 1.8×10⁹ 3.6×10⁹",
             "3.57%",
             "0 1 2 3 4",
+            "https://example.org/a?lang=en#intro",
+            "HTTP://example.org/path",
         ] {
             assert!(is_literal(text), "{text}");
         }
@@ -502,6 +519,7 @@ mod tests {
             "Set y = f(x).",
             "Estimate 1.2 × 10⁹.",
             "Read ⟦0⟧.",
+            "Read https://example.org/ before Friday.",
         ] {
             assert!(!is_literal(text), "{text}");
         }

@@ -1,12 +1,17 @@
 //! Built-in speech synthesis services.
 
+use std::sync::atomic::AtomicBool;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
 
 use crate::language::{self, Lang, service_code};
 use crate::service::{ServiceDefinition, ServiceEntry};
-use crate::translate::{SecretSource, ServiceError, lingva_base, lingva_response, percent_encode};
+use crate::translate::{
+    JsonRequests, SecretSource, ServiceError, check_active, lingva_base, lingva_response,
+    percent_encode,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Speech {
@@ -98,10 +103,29 @@ pub fn voice_tag(language: &str) -> String {
 pub fn synthesize(
     definition: &'static ServiceDefinition,
     entry: &ServiceEntry,
-    _secrets: &dyn SecretSource,
+    secrets: &dyn SecretSource,
     text: &str,
     language: &str,
 ) -> Result<Option<Speech>, ServiceError> {
+    synthesize_with_cancel(
+        definition,
+        entry,
+        secrets,
+        text,
+        language,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn synthesize_with_cancel(
+    definition: &'static ServiceDefinition,
+    entry: &ServiceEntry,
+    _secrets: &dyn SecretSource,
+    text: &str,
+    language: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<Speech>, ServiceError> {
+    check_active(cancel)?;
     if text.trim().is_empty() {
         return Err(ServiceError::Decode("请提供朗读文字。".into()));
     }
@@ -114,10 +138,17 @@ pub fn synthesize(
                 ));
             }
             let (voice, speed) = voice_options(definition, entry, language)?;
-            let audio = crate::local::speech(definition, entry, text, voice, speed)?;
+            let audio = crate::local::speech(definition, entry, text, voice, speed, cancel)?;
             Speech::wav(audio).map(Some)
         }
-        "lingva" => lingva(entry, definition, text, language).map(Some),
+        "lingva" => lingva(
+            entry,
+            definition,
+            text,
+            language,
+            &JsonRequests::new(cancel),
+        )
+        .map(Some),
         other => Err(ServiceError::Unsupported(format!(
             "没有实现服务「{other}」"
         ))),
@@ -176,6 +207,7 @@ fn lingva(
     definition: &'static ServiceDefinition,
     text: &str,
     language: &str,
+    requests: &JsonRequests<'_>,
 ) -> Result<Speech, ServiceError> {
     let text = text.trim();
     if text.is_empty() {
@@ -186,7 +218,7 @@ fn lingva(
         .and_then(|lang| service_code("lingva", lang))
         .unwrap_or("auto");
     let url = format!("{base}/api/v1/audio/{code}/{}", percent_encode(text));
-    let value = lingva_response(url)?;
+    let value = lingva_response(url, requests)?;
     parse_lingva(&value)
 }
 
@@ -294,6 +326,34 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn cancellation_blocks_platform_speech_and_the_lingva_request() {
+        let cancel = AtomicBool::new(true);
+        let system = definition(ServiceKind::Tts, "system").unwrap();
+        let error = synthesize_with_cancel(
+            system,
+            &ServiceEntry::new(system.kind, system.id),
+            &crate::translate::NoSecrets,
+            "private text",
+            "English",
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(error.explanation().contains("已停止"));
+
+        let service = definition(ServiceKind::Tts, "lingva").unwrap();
+        let mut entry = ServiceEntry::new(service.kind, service.id);
+        entry
+            .options
+            .insert("request_path".into(), "https://example.org".into());
+        let requests = JsonRequests {
+            cancel: &cancel,
+            send: &|_| panic!("cancelled speech reached the transport"),
+        };
+        let error = lingva(&entry, service, "private text", "English", &requests).unwrap_err();
+        assert!(error.explanation().contains("已停止"));
     }
 
     #[test]

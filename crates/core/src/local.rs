@@ -453,14 +453,18 @@ fn translation_messages(
     prompt: Option<&str>,
 ) -> Value {
     let (source, target) = (language(from), language(to));
-    let policy = prompt.map(|s| format!("{s}\n")).unwrap_or_default();
+    let mut policy = prompt.map(|s| format!("{s}\n")).unwrap_or_default();
+    if text.contains("RTTERM") {
+        policy.push_str(crate::glossary::INSTRUCTION);
+        policy.push('\n');
+    }
     if model.starts_with("translategemma:") {
         // TranslateGemma uses a single turn and two empty lines before the source.
         let prompt = format!(
             "You are a professional {source} to {target} translator. Convey the original meaning, tone and nuances in natural {target}. Preserve names, numbers, placeholders and line breaks.\n{policy}Return the translation alone. Please translate the following {source} text into {target}:\n\n\n{text}"
         );
         json!([{"role":"user","content":prompt}])
-    } else if prompt.is_none()
+    } else if policy.is_empty()
         && (to == Lang::ZhCn || (matches!(from, Lang::ZhCn | Lang::ZhTw) && to == Lang::En))
     {
         // Keep a short, fixed conversation in the source and target languages.
@@ -562,6 +566,7 @@ pub(crate) fn translate(
     from: Lang,
     to: Lang,
     prompt: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<String, ServiceError> {
     fn passage(
         local: &LocalService,
@@ -569,12 +574,14 @@ pub(crate) fn translate(
         from: Lang,
         to: Lang,
         prompt: Option<&str>,
+        cancel: &AtomicBool,
     ) -> Result<String, ServiceError> {
+        crate::translate::check_active(cancel)?;
         if text.chars().count() > 1600
             && let Some(parts) = SourcePartition::split(text, true)
         {
-            let first = passage(local, &parts.first, from, to, prompt)?;
-            let second = passage(local, &parts.second, from, to, prompt)?;
+            let first = passage(local, &parts.first, from, to, prompt, cancel)?;
+            let second = passage(local, &parts.second, from, to, prompt, cancel)?;
             return Ok(format!("{first}{}{second}", parts.separator));
         }
         let input = if prompt.is_none() && from == Lang::En && to == Lang::ZhCn {
@@ -582,7 +589,25 @@ pub(crate) fn translate(
         } else {
             std::borrow::Cow::Borrowed(text)
         };
-        let answer = local.chat(translation_messages(local.model, &input, from, to, prompt))?;
+        let mut answer = local.chat(translation_messages(local.model, &input, from, to, prompt))?;
+        if prompt.is_none() && to == Lang::En {
+            let days = terminology::weekdays::Weekdays::chinese(text);
+            if !days.matches(&answer) {
+                crate::translate::check_active(cancel)?;
+                answer = local.chat(translation_messages(
+                    local.model,
+                    &input,
+                    from,
+                    to,
+                    Some(&days.reminder()),
+                ))?;
+                if !days.matches(&answer) {
+                    return Err(ServiceError::Unsupported(
+                        terminology::weekdays::CONFLICT.into(),
+                    ));
+                }
+            }
+        }
         if prompt.is_none() && matches!(to, Lang::ZhCn | Lang::En) {
             Ok(terminology::keep_time_ambiguity(text, &answer).into_owned())
         } else {
@@ -594,21 +619,24 @@ pub(crate) fn translate(
     }
     let local = LocalService::new(def, entry)?;
     local.require_installed()?;
-    passage(&local, text, from, to, prompt)
+    passage(&local, text, from, to, prompt, cancel)
 }
 
 pub(crate) fn ocr(
     def: &'static ServiceDefinition,
     entry: &ServiceEntry,
     image: &[u8],
+    cancel: &AtomicBool,
 ) -> Result<String, ServiceError> {
     let local = LocalService::new(def, entry)?;
     local.require_installed()?;
     // Put the transcription on a fresh line. Without this separator GLM-OCR
     // can drop the first line of a compact bilingual screenshot.
-    local.chat(json!([{
+    let message = json!([{
         "role":"user", "content":"Text Recognition:\n", "images":[STANDARD.encode(image)]
-    }]))
+    }]);
+    crate::translate::check_active(cancel)?;
+    local.chat(message)
 }
 
 pub(crate) fn speech(
@@ -617,6 +645,7 @@ pub(crate) fn speech(
     text: &str,
     voice: &str,
     speed: Option<f64>,
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>, ServiceError> {
     let local = LocalService::new(def, entry)?;
     local.require_installed()?;
@@ -627,5 +656,6 @@ pub(crate) fn speech(
         body["speed"] = json!(speed);
         body["stream"] = json!(false);
     }
+    crate::translate::check_active(cancel)?;
     local.post("/v1/audio/speech", &body, 32 * 1024 * 1024)
 }

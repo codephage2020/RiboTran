@@ -27,6 +27,9 @@ pub fn init(cx: &mut App) {
     bind_keys(cx);
 
     let state = cx.new(AppState::load);
+    // A profile without secrets starts synchronously. Defer its launch
+    // actions only after the global state, windows and UI receiver exist.
+    let ready_at_start = state.read(cx).credentials == crate::state::CredentialAccess::Ready;
     cx.set_global(Services {
         state: state.clone(),
     });
@@ -54,6 +57,11 @@ pub fn init(cx: &mut App) {
             },
             |window, cx| {
                 let view = cx.new(|cx| PanelView::new(state.clone(), cx));
+                #[cfg(target_os = "macos")]
+                view.update(cx, |_, cx| {
+                    cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                        .detach();
+                });
                 // The theme is chosen at render time, so a system appearance change only needs
                 // a repaint, not new state.
                 let subscription = window.observe_window_appearance({
@@ -145,6 +153,9 @@ pub fn init(cx: &mut App) {
     });
 
     services::install(cx, state);
+    if ready_at_start {
+        cx.defer(after_credentials);
+    }
     if std::env::var_os("RIBOTRAN_OPEN_SETTINGS").is_some() {
         cx.defer(open_settings);
     }
@@ -189,12 +200,11 @@ pub(crate) fn after_credentials(cx: &mut App) {
         && !state.read(cx).store.exists()
         && !state.read(cx).is_configured()
         && std::env::var_os("RIBOTRAN_SUBMIT").is_none()
+        && std::env::var_os("RIBOTRAN_SHOW_PANEL").is_none()
     {
-        if crate::local_ai::available() {
-            cx.defer(move |cx| state.update(cx, |state, cx| state.show_panel(false, cx)));
-        } else {
-            cx.defer(open_settings);
-        }
+        // A new profile can try the bundled dictionary on either platform,
+        // including machines without a system model or any network access.
+        cx.defer(move |cx| state.update(cx, |state, cx| state.show_panel(false, cx)));
     }
     if let Ok(path) = std::env::var("RIBOTRAN_OPEN_DOCUMENT") {
         cx.defer(move |cx| open_document_window(cx, PathBuf::from(path)));
@@ -269,6 +279,11 @@ pub fn open_settings(cx: &mut App) {
                 crate::native_window::install_glass(ns_view, 0.);
             }
             let view = cx.new(|cx| SettingsView::new(state.clone(), cx));
+            #[cfg(target_os = "macos")]
+            view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                    .detach();
+            });
             // The root handles the tab and action chords. Without focus the window sits in
             // front but ignores them until something inside is clicked.
             let focus = view.read(cx).focus_handle(cx);
@@ -389,6 +404,11 @@ pub fn open_document_window(cx: &mut App, path: PathBuf) {
             let view_state = state.clone();
             view_state.update(cx, |state, cx| state.open_document(path, cx));
             let view = cx.new(|cx| DocumentView::new(view_state, cx));
+            #[cfg(target_os = "macos")]
+            view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, |_, _, cx| cx.notify())
+                    .detach();
+            });
             // The root handles the reading chords, so it needs the keyboard from the start.
             let focus = view.read(cx).focus_handle(cx);
             window.focus(&focus);
@@ -436,6 +456,8 @@ fn bind_keys(cx: &mut App) {
         bindings.extend([
             KeyBinding::new("escape", panel::HidePanel, Some(context)),
             KeyBinding::new("enter", panel::Submit, Some(context)),
+            KeyBinding::new(&primary("enter"), panel::ConfirmImprovement, Some(context)),
+            KeyBinding::new(&primary("r"), panel::Reply, Some(context)),
             KeyBinding::new("tab", panel::NextAction, Some(context)),
             KeyBinding::new("shift-tab", panel::PreviousAction, Some(context)),
             KeyBinding::new(&primary("c"), panel::CopyResult, Some(context)),

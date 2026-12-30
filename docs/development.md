@@ -66,9 +66,11 @@ cargo build --locked -p ribotran
 | [pages](../pages) | GitHub Pages 模板、脚本、样式、实机截图，以及与内置试用台共用的请求代码 |
 | [scripts](../scripts) · [工作流](../.github/workflows) | 测试、打包、运行器维护、发版与网站部署 |
 
-macOS 优先通过辅助功能直接回填选区。Windows 通过剪贴板和模拟粘贴写回，剪贴板内容仍符合预期时再恢复。Windows 面板需要前台焦点才能输入。材质、动效和平台适配见[设计规范](design.md)。
+[原处润色](../crates/app/src/state/improvement.rs)捕获原窗口、焦点控件、文本、范围和设置版本，生成后打开[对照页](../crates/app/src/panel/review.rs)。用户确认替换时再校验一次。校验失败保留原文，可手动复制草稿。macOS 优先通过辅助功能直接回填选区。Windows 通过剪贴板和模拟粘贴写回，剪贴板内容仍符合预期时再恢复。Windows 面板需要前台焦点才能输入。材质、动效和平台适配见[设计规范](design.md)。
 
 GPUI 当前依赖的 Taffy 固定使用旧版 grid 接口。[兼容包](../crates/grid-compat/src/lib.rs)只重新导出上游的 `Grid` 类型。[托管检查](../.github/workflows/verify.yml)会检查锁文件中来自注册表的实现版本。升级 GPUI 或 Taffy 时，复核 [grid 安全公告](https://github.com/advisories/GHSA-38c5-483c-4qqp)，在上游依赖支持修复版后移除适配和对应补丁。
+
+[个人术语](../crates/core/src/glossary.rs)负责匹配、保护和还原。[批量翻译](../crates/app/src/glossary.rs)把本机结果与引擎结果按原位置合并。处理文档时，使用 `Document::translation_segments` 迭代可翻译片段，按顺序写入 `Translations` 后调用 `render_translations` 或 `save_translations`。带链接或多种样式的段落可对应多个片段。
 
 ### 开放服务的调用路径
 
@@ -84,6 +86,10 @@ GPUI 当前依赖的 Taffy 固定使用旧版 grid 接口。[兼容包](../crate
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+python3 -B scripts/test-language.py --validate
+python3 -B scripts/test-language.py --context --validate
+python3 -B scripts/test-language.py --fidelity --validate
+python3 -B scripts/test-language.py --appraisal --validate
 ```
 
 [模型服务测试](../crates/core/tests/model_service.rs)使用本机模拟服务覆盖 SSE、普通 JSON、401 错误脱敏和上下文超限后的自动分段。
@@ -93,16 +99,31 @@ cargo test --locked --workspace
 开放服务的网页客户端由 [内置试用台](../crates/app/src/server/console.js)和官网共用 [open-service.js](../pages/open-service.js)。改动内置页面后请重新编译应用，官网预览需重新运行 `python3 scripts/build-pages.py`。使用 Node.js 的测试会在临时环回端口验证 HTTP 状态、认证、请求正文、媒体文件和复制出的 cURL、Python、Node.js 示例。将 `PWSH` 指向本机 `pwsh` 可执行文件，可同时验证 PowerShell 命令。
 
 ```sh
-node --test scripts/test-open-service.cjs
+node --test scripts/test-*.cjs
 python3 scripts/test-pages.py
 ```
 
-在 Mac 上构建应用包后，运行下面两项检查。扩展测试需要 Chrome，或将 `CHROME_BIN` 指向可用的 Chrome / chrome-headless-shell 可执行文件。桌面测试使用临时配置和模拟服务，检查 Agent 技能输出、本机程序路径、`/skill.md`、开放服务试用台、OpenAPI、16 个只读示例、网页分段、跨域限制、Markdown 代码块与源文件保护。输出的中位耗时和 P95 反映本机链路。
+在 Mac 上构建应用包后，运行下面两项检查。扩展测试需要 Chrome，或将 `CHROME_BIN` 指向可用的 Chrome / chrome-headless-shell 可执行文件。桌面测试使用临时配置和模拟服务，检查 Agent 技能输出、本机程序路径、`/skill.md`、开放服务试用台、OpenAPI、16 个只读示例、网页分段、跨域限制、运行中切换仅限本机、术语占位符和源文件保护。输出的中位耗时和 P95 反映本机链路。
 
 ```sh
 scripts/test-extension.sh
 python3 scripts/test-desktop.py
 ```
+
+在 Mac 上用 `RIBOTRAN_LOOKUP_REQUESTS=500 python3 scripts/test-desktop.py` 增加连续查词测试。先预热 12 次，再轮换普通词和技术短语，校验响应、用时和本机模拟服务调用数。内存为桌面主进程预热后、每 50 次及结束时采样的 RSS。模拟服务耗时、查词耗时和系统模型推理耗时分别评估。
+
+### 工作消息回归
+
+[语言测试](../scripts/test-language.py)使用虚构的工作消息和临时配置。`--validate` 可离线校验用例及错误对照。实际生成需要含 `RiboReading` 的 Mac 包和可用的系统模型。自定义构建目录时，将 `RIBOTRAN_BUILD_DIR` 指向包含 `RiboTran.app` 的目录。
+
+```sh
+python3 -B scripts/test-language.py --verbose
+python3 -B scripts/test-language.py --context --verbose
+python3 -B scripts/test-language.py --fidelity --verbose
+python3 -B scripts/test-language.py --appraisal --verbose
+```
+
+分别记录首次运行、复测和人工判读。优先检查人物分工、否定、时间、数字、承诺、原文漏句与新增事实。规则可以识别已列出的偏差，流畅度和同义改写需要逐句复查。新的盲测在查看结果前锁定原文和预期，再将复现的错误加入回归。
 
 ### 命令行诊断
 
@@ -140,5 +161,7 @@ node --check pages/open-service.js
 python3 scripts/build-pages.py --source-zip
 open build/pages/index.html
 ```
+
+本机打包后可运行 `python3 scripts/build-pages.py --local-version 0.1.0`。版本号与本机产物一致时，预览页会校验并链接 `build/dist` 内的桌面包和同版本扩展。使用 `build/pages/index.html` 打开预览，保留相邻的 `dist` 目录。
 
 默认生成带有当前应用版本号的准备页面，主按钮打开网页体验。用 `--source-zip` 同时归档重建网站所需的脚本、图标、版本信息、示例图片和素材。`python3 scripts/build-pages.py --repository codephage2020/RiboTran` 会查询线上稳定版。已有稳定版时，构建器匿名下载三份分发包并验证 SHA-256。网站目录只收录 HTML、样式、脚本、图标、截图和许可声明。部署和签名步骤见[实机测试与发版](releasing.md)。

@@ -29,6 +29,7 @@ rusto-rs.workspace = true
 image.workspace = true
 zip.workspace = true
 roxmltree.workspace = true
+markdown = "1"
 encoding_rs.workspace = true
 chardetng.workspace = true
 pdf-extract.workspace = true

@@ -15,9 +15,10 @@
   ]);
   const MATH = "math, [role=math], .mwe-math-element, .katex, .MathJax, .MathJax_Display, mjx-container";
   const LITERAL = MATH + ", code, kbd, samp, var, sub, sup, .sig-object, .notranslate";
+  const EDITABLE = "input, textarea, select, [contenteditable]:not([contenteditable='false' i]), " +
+    "[role='textbox' i], [role='searchbox' i]";
   const SKIP = LITERAL +
-    ", script, style, noscript, pre, svg, canvas, textarea, select, input, " +
-    "[contenteditable=''], [contenteditable='true'], .ribotran-translation";
+    ", script, style, noscript, pre, svg, canvas, .ribotran-translation, " + EDITABLE;
   const CHUNK = 32;
   const CALL = /\b(?:[a-z_]\w*\.)*[a-z_]\w*\(\)/gi;
   const SLOT = /⟦(\d+)⟧/g;
@@ -42,7 +43,7 @@
   function usable(element) {
     // Replacing a whole block would also discard any protected inline text.
     if (touched.has(element) || !element.translate || element.closest(SKIP) || element.isContentEditable ||
-        element.querySelector("input, textarea, select, button, pre, [contenteditable], [translate='no' i]")) {
+        element.querySelector(EDITABLE + ", button, pre, [translate='no' i]")) {
       return false;
     }
     return visible(element);
@@ -184,7 +185,16 @@
 
   function restore() {
     generation++;
+    const pending = pageState?.busy;
+    const changed = Boolean(pending || touched.size);
     pageState = null;
+    if (pending) {
+      try {
+        chrome.runtime.sendMessage({ type: "ribotran-page-stop" }).catch(() => {});
+      } catch {
+        // An extension reload may have invalidated this document's channel.
+      }
+    }
     clearStatus();
     for (const element of touched) {
       element.__ribotranNote?.remove();
@@ -196,7 +206,11 @@
       element.__ribotranOriginal = null;
     }
     touched.clear();
+    return changed;
   }
+
+  // Browsers may retain the document in their back/forward cache.
+  window.addEventListener("pagehide", restore);
 
   function showStatus(text, dots) {
     if (!status) {
@@ -225,9 +239,13 @@
     status = null;
   }
 
-  async function request(texts) {
-    const response = await chrome.runtime.sendMessage({ type: "ribotran-page", texts });
-    if (!response?.ok) throw new Error(response?.message || "翻译失败");
+  async function request(texts, options) {
+    const response = await chrome.runtime.sendMessage({ type: "ribotran-page", texts, ...options });
+    if (!response?.ok) {
+      const error = new Error(response?.message || "翻译失败，请在扩展中重新测试连接。");
+      error.disconnected = response?.disconnected;
+      throw error;
+    }
     if (!Array.isArray(response.data) || response.data.length !== texts.length ||
         response.data.some(text => typeof text !== "string")) {
       throw new Error("返回的译文数量不对");
@@ -237,8 +255,8 @@
 
   // Some engines drop or translate delimiters. Only for affected sentences,
   // retry the prose between slots and put the literals back in source order.
-  async function translateBatch(sources, job) {
-    const answers = await request(sources);
+  async function translateBatch(sources, job, options) {
+    const answers = await request(sources, options);
     const retry = new Map();
     const pieces = new Map();
     sources.forEach((source, i) => {
@@ -267,7 +285,7 @@
     for (let i = 0; i < texts.length; i += CHUNK) {
       if (generation !== job) return [];
       const slice = texts.slice(i, i + CHUNK);
-      const values = await request(slice);
+      const values = await request(slice, options);
       slice.forEach((part, n) => {
         const translated = values[n].trim();
         pieces.set(part, translated && !translated.includes("⟦") ? translated : part);
@@ -280,7 +298,7 @@
     return answers;
   }
 
-  async function translatePage(mode) {
+  async function translatePage(mode, options) {
     restore();
     const job = generation;
     let count = 0;
@@ -305,7 +323,7 @@
           stopWaiting = undefined;
           showStatus(progress());
         }
-        const translations = await translateBatch(slice, job);
+        const translations = await translateBatch(slice, job, options);
         if (job !== generation) return { ok: false, cancelled: true };
         count += applyBatch(groups, slice, translations, mode);
       }
@@ -314,7 +332,7 @@
     } catch (error) {
       if (job !== generation) return { ok: false, cancelled: true };
       clearStatus();
-      return { ok: false, message: String(error?.message || error) };
+      return { ok: false, message: String(error?.message || error), disconnected: error?.disconnected };
     }
   }
 
@@ -325,8 +343,11 @@
     }
     if (message?.type === "ribotran-page-translate") {
       const mode = message.mode === "bilingual" ? "bilingual" : "translation";
-      const pending = translatePage(mode);
-      const state = { mode, busy: true };
+      // Keep retries and later batches on the same port and processing scope,
+      // even if the popup is closed or another tab changes its preferences.
+      const options = { port: message.port, localOnly: message.localOnly !== false };
+      const pending = translatePage(mode, options);
+      const state = { mode, busy: true, ...options };
       pageState = state;
       pending.then((result) => {
         if (pageState === state) pageState = { mode, busy: false, result };
@@ -335,8 +356,7 @@
       return true;
     }
     if (message?.type === "ribotran-page-restore") {
-      restore();
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, restored: restore() });
     }
     return false;
   });

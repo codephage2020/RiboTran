@@ -64,31 +64,36 @@ module.exports = async function stage({github, context, core}, env = process.env
   const prior = win ? JSON.parse(env.PRIVATE_DRAFT) : null;
   const payloads = new Map();
   const hashes = new Map();
-  function pair(name, checksum, data, sendChecksum) {
+  function pair(name, checksum, dir, sendChecksum) {
+    const data = dir ? readLocal(dir, name) : null;
+    if (preview && data) checksum = digest(data);
     assert.match(checksum, sha256);
+    const manifest = Buffer.from((name === exe ? checksum.toUpperCase() : checksum) + '  ' + name + '\n');
     if (data) {
       assert.equal(digest(data), checksum, 'Local package changed since verification');
+      assert(manifest.equals(readLocal(dir, name + '.sha256')), 'Local checksum changed since verification');
       payloads.set(name, data);
     }
-    const manifest = Buffer.from((name === exe ? checksum.toUpperCase() : checksum) + '  ' + name + '\n');
     hashes.set(name, checksum);
     hashes.set(name + '.sha256', digest(manifest));
     if (sendChecksum) payloads.set(name + '.sha256', manifest);
   }
   if (preview) {
-    const data = win ? undefined : readLocal(path.join(env.GITHUB_WORKSPACE, 'build'), site);
-    pair(site, win ? prior.siteDigest : digest(data), data, win);
+    pair(site, prior?.siteDigest, win ? null : path.join(env.GITHUB_WORKSPACE, 'build'), win);
   } else {
+    // Bind both native directories before the first upload on either runner.
+    assert.match(mac.folder, /^release-\d+\.\d+\.\d+-[0-9a-f]{8}\.[A-Za-z0-9]{6}$/);
+    assert.match(windows.folder, /^release-[0-9a-f]{8}-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    assert(mac.folder.startsWith('release-' + v + '-' + sha.slice(0, 8) + '.') &&
+      windows.folder.startsWith('release-' + sha.slice(0, 8) + '-'), 'Unexpected package directory for this revision');
     const local = win ? windows : mac;
-    assert.match(local.folder, win ? /^release-[0-9a-f]{8}-[0-9a-f-]{36}$/ :
-      /^release-\d+\.\d+\.\d+-[0-9a-f]{8}\.[A-Za-z0-9]{6}$/);
     const root = win ? env.LOCALAPPDATA : path.join(env.HOME, 'Library');
     const dir = path.join(root, 'RiboTran-CI', 'artifacts', local.folder);
     assert(fs.lstatSync(dir).isDirectory(), 'Unexpected release directory');
     assert.equal(readLocal(dir, 'commit.txt').toString('ascii').trim(), sha);
     for (const name of [dmg, extension, exe]) {
       const localFile = (name === exe) === win;
-      pair(name, (name === exe ? windows : mac).files[name], localFile ? readLocal(dir, name) : null, localFile);
+      pair(name, (name === exe ? windows : mac).files[name], localFile ? dir : null, localFile);
     }
   }
 
@@ -108,18 +113,21 @@ module.exports = async function stage({github, context, core}, env = process.env
   if (source.private !== true || approved) assert.equal(approved, sha, 'Review the exact main revision');
   assert.equal(context.payload.inputs?.mode, mode);
   assert.equal(context.payload.sender?.id, 39155160);
-  assert.equal((await git.getRef({...repo, ref: 'heads/main'})).data.object.sha, sha, 'main advanced. Run Release again.');
-  try {
-    await git.getRef({...repo, ref: 'tags/' + tag});
-    throw new Error('Tag already exists. Review the release manually.');
-  } catch (error) {
-    if (error.status !== 404) throw error;
+  async function checkTarget() {
+    assert.equal((await git.getRef({...repo, ref: 'heads/main'})).data.object.sha, sha, 'main advanced. Run Release again.');
+    try {
+      await git.getRef({...repo, ref: 'tags/' + tag});
+      throw new Error('Tag already exists. Review the release manually.');
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
   }
+  await checkTarget();
 
   let id;
   if (win) {
     id = prior.id;
-    assert(Number.isSafeInteger(id) && id > 0 && prior.tag === tag);
+    assert.equal(prior.tag, tag);
   } else {
     const releases = await github.paginate(repos.listReleases, {...repo, per_page: 100});
     const matches = releases.filter(item => item.tag_name === tag);
@@ -128,10 +136,11 @@ module.exports = async function stage({github, context, core}, env = process.env
       tag_name: tag, draft: true, prerelease: true, name: pending, body: notes})).data.id;
   }
 
+  assert(Number.isSafeInteger(id) && id > 0, 'Invalid draft ID');
   const request = {...repo, release_id: id};
   async function inspect() {
     const {data} = await repos.getRelease(request);
-    assert(data.draft === true && data.tag_name === tag && data.target_commitish === sha,
+    assert(data.id === id && data.draft === true && data.tag_name === tag && data.target_commitish === sha,
       'The existing release does not match this run');
     assert((data.name === pending && data.prerelease) || (data.name === title && data.prerelease === preview),
       'Existing draft settings changed');
@@ -142,38 +151,45 @@ module.exports = async function stage({github, context, core}, env = process.env
         asset.digest === 'sha256:' + hashes.get(asset.name), 'Unexpected or incomplete remote asset');
       seen.add(asset.name);
     }
+    if (data.name === title) assert.equal(seen.size, hashes.size, 'Previously verified draft lost an asset');
     return {seen, data};
   }
 
-  const {seen} = await inspect();
+  if (!win) await checkTarget();
+  let result = await inspect();
   if (win) {
     for (const name of hashes.keys()) {
-      if (!payloads.has(name)) assert(seen.has(name), 'Missing first-stage asset');
+      if (!payloads.has(name)) assert(result.seen.has(name), 'Missing first-stage asset');
     }
   }
   for (const [name, data] of payloads) {
-    if (!seen.has(name)) {
-      try {
-        await repos.uploadReleaseAsset({...request, name, data, headers: {
-          'content-type': 'application/octet-stream', 'content-length': data.length
-        }});
-      } catch (error) {
-        // A lost response may follow a successful upload. Never log request bytes.
-        if (!(await inspect()).seen.has(name)) {
-          throw new Error('Upload failed for ' + name + ' (' + (error.status || 'network error') + ')');
-        }
-      }
+    if (result.seen.has(name)) continue;
+    let failure;
+    try {
+      await repos.uploadReleaseAsset({...request, name, data, headers: {
+        'content-type': 'application/octet-stream', 'content-length': data.length
+      }});
+    } catch (error) {
+      // A lost response may follow a successful upload. Never log request bytes.
+      failure = error.status || 'network error';
+    }
+    const previous = result.seen;
+    // Stop between files if the draft was edited or published during an upload.
+    await checkTarget();
+    result = await inspect();
+    for (const sent of previous) assert(result.seen.has(sent), 'Asset removed during staging');
+    if (!result.seen.has(name)) {
+      throw new Error('Upload failed for ' + name + ' (' + (failure || 'missing upload') + ')');
     }
   }
-  const result = await inspect();
   for (const name of payloads.keys()) assert(result.seen.has(name), 'Missing uploaded file');
   if (!win) return {id, tag, siteDigest: hashes.get(site)};
   assert.equal(result.seen.size, hashes.size, 'Missing release assets');
-  assert.equal((await git.getRef({...repo, ref: 'heads/main'})).data.object.sha, sha, 'main moved during staging.');
   if (result.data.name === pending) {
     // Omitting tag_name on a draft edit can reset it to GitHub's untagged-* placeholder.
     await repos.updateRelease({...request, name: title, draft: true, prerelease: preview,
       tag_name: tag, target_commitish: sha});
+    await checkTarget();
   }
   const final = await inspect();
   assert(final.data.name === title && final.seen.size === hashes.size);

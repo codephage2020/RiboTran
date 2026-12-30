@@ -6,11 +6,12 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::translate::{HttpRequest, ServiceError, send_bytes_within};
+use crate::translate::{ServiceError, check_active, download_model};
 
 /// Validate the detector, recognizer and dictionary together before loading them.
 const FILES: &[(&str, &str, &str)] = &[
@@ -49,8 +50,9 @@ pub fn models_dir() -> PathBuf {
 // on a failed setup so a later request can retry without restarting the application.
 static ENGINE: Mutex<Option<rusto::RustO>> = Mutex::new(None);
 
-fn load(download_missing: bool) -> Result<rusto::RustO, ServiceError> {
-    let dir = ensure_models(download_missing)?;
+fn load(download_missing: bool, cancel: &AtomicBool) -> Result<rusto::RustO, ServiceError> {
+    let dir = ensure_models(download_missing, cancel)?;
+    check_active(cancel)?;
     rusto::RustO::initialize(rusto::InitializeConfig::ppv6(
         dir.join("det.onnx"),
         dir.join("rec.onnx"),
@@ -61,28 +63,39 @@ fn load(download_missing: bool) -> Result<rusto::RustO, ServiceError> {
 
 /// Verify the cache without creating directories, downloading or warming the engine.
 pub fn check_files() -> Result<(), ServiceError> {
-    ensure_models(false).map(|_| ())
+    ensure_models(false, &AtomicBool::new(false)).map(|_| ())
 }
 
 fn with_engine<T>(
     download_missing: bool,
+    cancel: &AtomicBool,
     run: impl FnOnce(&mut rusto::RustO) -> T,
 ) -> Result<T, ServiceError> {
     let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    check_active(cancel)?;
     let engine = match slot.as_mut() {
         Some(engine) => engine,
-        None => slot.insert(load(download_missing)?),
+        None => slot.insert(load(download_missing, cancel)?),
     };
+    check_active(cancel)?;
     Ok(run(engine))
 }
 
 pub fn prepare(download_missing: bool) -> Result<(), ServiceError> {
-    with_engine(download_missing, |_| ())
+    with_engine(download_missing, &AtomicBool::new(false), |_| ())
 }
 
 pub fn recognize(image: &[u8]) -> Result<String, ServiceError> {
+    recognize_with_cancel(image, &AtomicBool::new(false))
+}
+
+pub(crate) fn recognize_with_cancel(
+    image: &[u8],
+    cancel: &AtomicBool,
+) -> Result<String, ServiceError> {
+    check_active(cancel)?;
     let source = rusto::ImageSource::Bytes(image.to_vec());
-    let result = with_engine(true, |engine| {
+    let result = with_engine(true, cancel, |engine| {
         engine.detect_text(&source, &rusto::OcrRunOptions::default())
     })?
     .map_err(|error| {
@@ -117,9 +130,10 @@ fn valid(bytes: &[u8], expected: &str) -> bool {
     format!("{:x}", Sha256::digest(bytes)) == expected
 }
 
-fn ensure_models(download_missing: bool) -> Result<PathBuf, ServiceError> {
+fn ensure_models(download_missing: bool, cancel: &AtomicBool) -> Result<PathBuf, ServiceError> {
     let dir = models_dir();
     for (name, path, digest) in FILES {
+        check_active(cancel)?;
         let file = dir.join(name);
         if file
             .metadata()
@@ -133,9 +147,11 @@ fn ensure_models(download_missing: bool) -> Result<PathBuf, ServiceError> {
                 "请先在设置的「截图」中准备 Rapid OCR 模型。".into(),
             ));
         }
+        check_active(cancel)?;
         std::fs::create_dir_all(&dir).map_err(|_| {
             ServiceError::Decode("无法创建 OCR 模型目录，请检查存储位置和写入权限。".into())
         })?;
+        check_active(cancel)?;
         download(&format!("{BASE}{path}"), &file, digest)?;
     }
     Ok(dir)
@@ -143,8 +159,7 @@ fn ensure_models(download_missing: bool) -> Result<PathBuf, ServiceError> {
 
 /// Write beside the target and rename, so an interrupted download never looks complete.
 fn download(url: &str, file: &Path, digest: &str) -> Result<(), ServiceError> {
-    let request = HttpRequest::get(url);
-    let bytes = send_bytes_within(&request, DOWNLOAD_TIMEOUT).map_err(|error| {
+    let bytes = download_model(url, DOWNLOAD_TIMEOUT).map_err(|error| {
         ServiceError::Decode(match error {
             ServiceError::Http { status: 404, .. } => {
                 "下载 OCR 模型失败，找不到模型文件，请检查应用更新。".into()
@@ -184,6 +199,23 @@ fn write_model_file(file: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_precedes_automatic_model_downloads_and_inference() {
+        let cancel = AtomicBool::new(true);
+        assert!(
+            ensure_models(true, &cancel)
+                .unwrap_err()
+                .explanation()
+                .contains("已停止")
+        );
+        assert!(
+            recognize_with_cancel(&[], &cancel)
+                .unwrap_err()
+                .explanation()
+                .contains("已停止")
+        );
+    }
 
     #[test]
     fn the_models_live_under_the_app_data_directory() {

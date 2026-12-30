@@ -17,7 +17,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-BUILD = Path(__file__).resolve().parents[1] / os.environ.get("RIBOTRAN_BUILD_DIR", "build")
+BUILD = (Path(__file__).resolve().parents[1] / os.environ.get("RIBOTRAN_BUILD_DIR", "build")).resolve()
 APP = BUILD / "RiboTran.app/Contents/MacOS/ribotran"
 TOOLS = {"ribotran_" + name for name in (
     "services", "translate", "translate_batch", "ocr", "ocr_translate", "tts",
@@ -37,7 +37,7 @@ class Translator(BaseHTTPRequestHandler):
             return
         text = parse_qs(urlsplit(self.path).query)["q"][0]
         self.server.seen.append(text)
-        self.reply([[[f"译文 {text}"]]])
+        self.reply([[[self.server.answers.get(text, f"译文 {text}")]]])
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -60,6 +60,7 @@ class Translator(BaseHTTPRequestHandler):
             self.reply({"message": {"content": output}, "done": True, "done_reason": "stop"})
             return
         assert request["model"] == "test-model"
+        self.server.models.append(request)
         self.reply({"choices": [{"message": {"content": "你好"}}]})
 
     def reply(self, value):
@@ -227,6 +228,9 @@ def check_cli(home, env, port):
         assert not image.exists()
     card = run("card", "--source", "Hello world", "--result", "你好世界", "--out", image)
     assert card["png_bytes"] == image.stat().st_size
+    original = image.read_bytes()
+    blocked = run("card", "--source", "Other", "--result", "其他", "--out", image, status=74)
+    assert "已存在" in blocked["error"] and image.read_bytes() == original
     text = run("ocr", image)["text"]
     assert "hello" in text.lower() and "你好" in text, text
     bilingual = home / "bilingual.png"
@@ -330,7 +334,7 @@ def check_open_service(base, services, endpoint):
     print("Console assets, OpenAPI and all 16 read-only examples passed")
 
 
-def check_saved_defaults(config, settings, env, post):
+def check_saved_defaults(save, env, post, fixture):
     """Two already-connected clients and HTTP should see the next saved selection."""
     from contextlib import ExitStack
     from select import select
@@ -351,17 +355,21 @@ def check_saved_defaults(config, settings, env, post):
     def call(proc, tool, **args):
         return request(proc, "tools/call", {"name": "ribotran_" + tool, "arguments": args})
 
-    def cli(*args):
-        return json.loads(subprocess.check_output([APP, "--json", *args], env=env, timeout=30))
+    def cli(*args, status=0):
+        result = subprocess.run([APP, "--json", *args], env=env, capture_output=True, timeout=30)
+        assert result.returncode == status, (args, result)
+        return json.loads(result.stdout)
 
-    def save(**values):
-        staged = config.with_suffix(".next")
-        staged.write_text(json.dumps({**settings, **values}))
-        staged.replace(config)
+    def check_discovery(allowed):
+        tools = {t["name"]: t for t in request(remote, "tools/list", {})["tools"]}
+        assert ("ribotran_collect" in tools) is allowed
+        assert tools["ribotran_translate"]["annotations"]["openWorldHint"] is allowed
+        assert call(remote, "services")["structuredContent"]["can_collect"] is allowed
+        assert not call(local, "services")["structuredContent"]["can_collect"]
 
     with ExitStack() as stack:
         agents = []
-        for flags in ([], ["--allow-remote"]):
+        for flags in ([], ["--allow-remote", "--allow-collection"]):
             proc = stack.enter_context(subprocess.Popen([APP, "mcp", *flags], env=env,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
             agents.append(proc)
@@ -410,7 +418,160 @@ def check_saved_defaults(config, settings, env, post):
             assert call(proc, "translate", text="Good morning.", to="zh")["structuredContent"]["text"] == "早上好。"
         assert post("lookup", {"text": "apple"})["data"]["service"] == "ecdict"
         assert cli("lookup", "apple", "--local-only")["service"] == "ecdict"
+
+        invitation = "Can you join us on Friday at noon?"
+        draft = cli("reply", "accept", "--source", invitation, "--to", "en", "--local-only")
+        assert draft["service"] == "preset" and "join" in draft["text"]
+        args = dict(text="accept", source=invitation, to="en")
+        assert call(local, "reply", **args)["structuredContent"] == post("reply", args)["data"] == draft
+        assert cli("reply", "我会先确认。", "--source", invitation, "--service", "model")["service"] == "model"
+        assert "我会先确认" in str(fixture.models[-1]) and invitation not in str(fixture.models[-1])
+
+        check_terms(save, cli, post, fixture, local, remote, call)
+        check_discovery(True)
+        save(local_only=True, http_collection=True)
+        assert post("config", {})["data"]["local_only"]
+        assert not post("services", {"local_only": False})["data"]["can_collect"]
+        check_discovery(False)
+        def counters():
+            return tuple(map(len, (fixture.seen, fixture.models, fixture.chats, fixture.anki)))
+
+        baseline = counters()
+        record = Path(env["HOME"]) / "Library/Application Support/RiboTran/check.json"
+        previous = record.read_bytes() if record.exists() else None
+        check = cli("check", "--verbose", status=69)
+        assert not check["ok"] and "仅限本机" in check["reason"]
+        assert (record.read_bytes() if record.exists() else None) == previous
+        assert call(remote, "collect", text="private", result="保密", save=True)["isError"]
+        assert call(remote, "lookup", text="apple")["structuredContent"]["service"] == "ecdict"
+        assert "translate" in cli("services")["requires_remote"]
+        for path, body in [
+                ("translate", dict(text="private")),
+                ("page_translate", dict(texts=["private"])),
+                ("document_translate", dict(format="md", content="# private\n", to="zh")),
+                ("action", dict(text="private", action="proofread", service="model")),
+                ("reply", dict(text="我会先确认。", source=invitation, service="model", to="en")),
+                ("ocr_translate", dict(image_base64=encoded, translate_service="google", to="zh")),
+        ]:
+            tool = "translate_batch" if path == "page_translate" else path
+            failure = call(remote, tool, **body, local_only=False)
+            assert failure.get("isError") and "仅限本机" in str(failure), (tool, failure)
+            try:
+                post("v1/" + path, {**body, "local_only": False})
+            except HTTPError as error:
+                assert error.code == 400 and "仅限本机" in str(json.load(error))
+            else:
+                raise AssertionError("Saved local-only policy must take priority")
+        assert "private" not in fixture.seen
+        assert counters() == baseline, (baseline, counters())
+        save()
+        check_discovery(True)
+        assert call(remote, "translate", text="restored", to="zh")["structuredContent"]["text"] == "译文 restored"
+        assert call(local, "translate", text="private")["isError"]
     print("Saved defaults updated live across two MCP sessions, HTTP and CLI")
+
+
+def check_terms(save, cli, post, fixture, local, remote, call):
+    word, name = "CloudLark", "测试云雀"
+    terms = [dict(source=word, translation=name, to="zh"),
+             dict(source="色彩中枢", translation="color hub", to="en")]
+    save(glossary=terms, english_spelling="british")
+    for view in (post("config", {}), post("services", {}), cli("services"), call(remote, "services")):
+        assert all(t[field] not in str(view) for t in terms for field in ("source", "translation"))
+
+    sent = len(fixture.seen)
+    calls = len(fixture.chats), len(fixture.models)
+    assert cli("translate", word, "--to", "zh", "--local-only")["text"] == name
+    assert cli("translate", word, "--from", "auto", "--to", "zh", "--local-only")["text"] == name
+    assert cli("translate", "色彩中枢", "--to", "en")["text"] == "color hub"
+    assert call(local, "lookup", text=word, to="zh")["structuredContent"]["service"] == "glossary"
+    assert call(remote, "translate", text=word, to="zh")["structuredContent"]["text"] == name
+    assert post("translate", {"text": word, "to": "zh"})["data"] == name
+    assert post("page_translate", {"texts": [word, ""], "to": "zh"})["data"] == [name, ""]
+    doc = dict(format="md", content=f"# {word}\n", to="zh")
+    assert post("document_translate", doc)["data"]["content"] == f"# {name}\n"
+    assert post("document_translate", dict(doc, local_only=True))["data"]["content"] == f"# {name}\n"
+    assert post("page_translate", dict(texts=[word, "", word], to="zh", local_only=True))["data"] == [name, "", name]
+    assert len(fixture.seen) == sent
+
+    # Only the masked sentence reaches the engine, even in a partly local batch.
+    mixed, answer = f"Review {word} before Friday.", f"请在周五前检查{name}。"
+    masked = "Review RTTERM0X before Friday."
+    fixture.answers[masked] = "请在周五前检查RTTERM0X。"
+    assert cli("translate", mixed, "--to", "zh")["text"] == answer
+    assert call(remote, "translate", text=mixed, to="zh")["structuredContent"]["text"] == answer
+    assert post("translate", {"text": mixed, "to": "zh"})["data"] == answer
+    assert post("page_translate", {"texts": [word, mixed, word], "to": "zh"})["data"] == [name, answer, name]
+    doc["content"] += f"\n{mixed}\n"
+    assert post("document_translate", doc)["data"]["content"] == f"# {name}\n\n{answer}\n"
+    assert fixture.seen[sent:] == [masked] * 5, fixture.seen[sent:]
+
+    source = "分析色彩中枢的颜色和行为。"
+    english = "分析RTTERM0X的颜色和行为。"
+    fixture.answers[english] = "We analyze the color and behavior of RTTERM0X."
+    expected = "We analyse the colour and behaviour of color hub."
+    assert cli("translate", source, "--to", "en")["text"] == expected
+    assert post("page_translate", {"texts": [source], "to": "en"})["data"] == [expected]
+    document = post("document_translate", dict(format="txt", content=source, to="en"))
+    assert document["data"]["content"] == expected + "\n", document
+
+    missing = f"Remove {word} from the list."
+    dropped = "Remove RTTERM0X from the list."
+    fixture.answers[dropped] = "damaged-output"
+    cli_error = cli("translate", missing, "--to", "zh", status=69)
+    assert "术语" in cli_error["error"] and "text" not in cli_error
+    mcp_error = call(remote, "translate", text=missing, to="zh")
+    assert mcp_error["isError"] and "structuredContent" not in mcp_error
+    errors = [cli_error, mcp_error]
+    for route, body in [("translate", dict(text=missing)), ("page_translate", dict(texts=[word, missing])),
+                        ("document_translate", dict(format="md", content=f"# {word}\n\n{missing}"))]:
+        try:
+            post("v1/" + route, {**body, "to": "zh"})
+        except HTTPError as error:
+            payload = json.load(error)
+            assert error.code == 400 and "data" not in payload
+            errors.append(payload)
+        else:
+            raise AssertionError((route, "accepted an incomplete translation"))
+    for message in map(str, errors):
+        assert "术语" in message and "damaged-output" not in message and "RTTERM" not in message
+    assert fixture.seen[sent:] == [masked] * 5 + [english] * 3 + [dropped] * 5, fixture.seen[sent:]
+    assert calls == (len(fixture.chats), len(fixture.models))
+    print("Personal terminology, masked requests, spelling and damaged translations passed")
+
+
+def check_lookup_load(proc, post, fixture, count):
+    """Exercise the running desktop process, not CLI launches or remote models."""
+    queries = [("apple", "苹果"), ("code review", "代码审查"),
+               ("pull request", "拉取请求"), ("feature flag", "功能开关")]
+
+    def resident_mib():
+        return int(subprocess.check_output(
+            ["/bin/ps", "-o", "rss=", "-p", str(proc.pid)], text=True
+        ).strip()) / 1024
+
+    def lookup(index):
+        word, expected = queries[index % len(queries)]
+        start = time.perf_counter()
+        data = post("v1/lookup", dict(text=word, to="zh", local_only=True, service="ecdict"))["data"]
+        elapsed = 1000 * (time.perf_counter() - start)
+        assert data["service"] == "ecdict" and expected in data["text"], data
+        return elapsed
+
+    sent = (len(fixture.seen), len(fixture.models), len(fixture.chats))
+    for i in range(12):
+        lookup(i)
+    memory = [resident_mib()]
+    times = []
+    for i in range(count):
+        times.append(lookup(i))
+        if (i + 1) % 50 == 0 or i + 1 == count:
+            memory.append(resident_mib())
+    assert sent == (len(fixture.seen), len(fixture.models), len(fixture.chats))
+    print(f"Local lookup n={count} median {statistics.median(times):.2f} ms, "
+          f"p95 {sorted(times)[(95 * count - 1) // 100]:.2f} ms, "
+          f"desktop RSS (MiB) warm {memory[0]:.1f}, sampled max {max(memory):.1f}, "
+          f"end {memory[-1]:.1f}. No translator or model calls.")
 
 
 def exercise(home, fixture):
@@ -421,6 +582,7 @@ def exercise(home, fixture):
         port = sock.getsockname()[1]
     endpoint = f"http://127.0.0.1:{fixture.server_port}"
     settings = {
+        "server_enabled": True,
         "server_port": port,
         "check_updates": False,
         "my_language": "简体中文",
@@ -443,6 +605,15 @@ def exercise(home, fixture):
         "improvement_shortcut": None,
     }
     config.write_text(json.dumps(settings))
+
+    def save(**values):
+        staged = config.with_suffix(".next")
+        staged.write_text(json.dumps({**settings, **values}))
+        staged.replace(config)
+        # The desktop watcher revokes in-flight requests when it reloads the policy.
+        # Let it process the atomic save before starting a new request.
+        time.sleep(0.2)
+
     doc = home / "example.md"
     original = "\ufeff````md\n```\nkeep this code\n````\n\n# Example\n\nMeeting notes\n"
     doc.write_text(original)
@@ -467,15 +638,19 @@ def exercise(home, fixture):
     start = time.monotonic()
     proc = subprocess.Popen([APP], env=env)
     try:
-        for _ in range(150):
+        # Catch a policy swap on launch by probing as soon as the socket
+        # opens. This profile has no credential reads to wait for.
+        while time.monotonic() - start < 15:
             if proc.poll() is not None:
                 raise RuntimeError("Desktop process exited during launch")
             try:
                 with urlopen(base, timeout=1) as response:
-                    if json.load(response)["data"] == "RiboTran":
-                        break
+                    assert json.load(response)["data"] == "RiboTran"
+                    break
+            except HTTPError:
+                raise
             except OSError:
-                time.sleep(0.1)
+                time.sleep(0.01)
         else:
             raise TimeoutError("Local service did not start")
         print(f"Local service ready in {time.monotonic() - start:.3f} s")
@@ -537,8 +712,7 @@ def exercise(home, fixture):
             else:
                 raise AssertionError((route, "request unexpectedly accepted"))
         assert "private" not in fixture.seen and len(fixture.anki) == 2
-        settings["http_collection"] = True
-        config.write_text(json.dumps(settings))
+        save(http_collection=True)
         try:
             assert post("services", {})["data"]["can_collect"]
             with urlopen(base + "openapi.json", timeout=5) as response:
@@ -548,8 +722,7 @@ def exercise(home, fixture):
             assert post("collect", {"text": "word", "result": "单词", "save": True})["data"]["saved"]
             assert len(fixture.anki) == 4
         finally:
-            settings["http_collection"] = False
-            config.write_text(json.dumps(settings))
+            save()
         print("HTTP discovery, redaction, PNG to OCR, local policy, explicit writes and WAV passed")
         cors_request = Request(base + "services", method="OPTIONS", headers={"Origin": "http://localhost:3000"})
         with urlopen(cors_request, timeout=5) as response:
@@ -601,7 +774,10 @@ def exercise(home, fixture):
         assert not any("keep this code" in text for text in fixture.seen)
         assert doc.read_text() == original
         assert proc.poll() is None
-        check_saved_defaults(config, settings, env, post)
+        count = int(os.environ.get("RIBOTRAN_LOOKUP_REQUESTS", "0"))
+        if count > 0:
+            check_lookup_load(proc, post, fixture, count)
+        check_saved_defaults(save, env, post, fixture)
         print("Desktop smoke tests passed")
     finally:
         if proc.poll() is None:
@@ -616,6 +792,8 @@ def exercise(home, fixture):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Translator) as server:
         server.seen = []
+        server.answers = {}
+        server.models = []
         server.anki = []
         server.chats = []
         threading.Thread(target=server.serve_forever, daemon=True).start()

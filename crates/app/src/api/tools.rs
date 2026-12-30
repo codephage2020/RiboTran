@@ -78,8 +78,8 @@ tools! {
         "Revise a draft using a style or a custom instruction. Omit to to keep the draft language.",
         ["text"], ["style", "instruction", "to", "service", "local_only"]),
     Reply("reply", "reply", "回复草稿",
-        "Write an outgoing reply in the requested language. Supply your intended message or a preset (accept, details, later, decline). Never sends it.",
-        ["text"], ["to", "service", "local_only"]),
+        "Draft a reply using your intended message or a preset (accept, details, later, decline). Optionally supply the incoming message as source for on-device context. Never sends the draft.",
+        ["text"], ["source", "to", "service", "local_only"]),
     Document("document_translate", "document_translate", "文档和字幕",
         "Translate a supplied document, preserving markup, subtitles and document structure. PDF text is exported as Markdown. Returns content, format and encoding.",
         ["format", "content"], ["encoding", "to", "service", "local_only"]),
@@ -166,6 +166,9 @@ impl Tool {
                 "selection" => {
                     json!({"type":"string","minLength":1,"maxLength":38,"description":"Exact substring from text."})
                 }
+                "source" => {
+                    json!({"type":"string","minLength":1,"maxLength":self.text_limit(),"description":"Incoming message. Only on-device writing engines receive this context."})
+                }
                 "format" => json!({"type":"string","enum":ribotran_core::document::EXTENSIONS}),
                 "encoding" => json!({"type":"string","enum":["utf8","base64"]}),
                 "content" => {
@@ -195,7 +198,7 @@ impl Tool {
             Self::Action => "运行已保存的写作动作，也可以直接校对、总结或起草邮件。",
             Self::Explain => "用中文解释短语在原句中的含义。选词需与原文一致。",
             Self::Rewrite => "精简文字、调整语气，或按自定义要求改写。",
-            Self::Reply => "根据回复大意或预设意图起草回复。草稿由你确认和发送。",
+            Self::Reply => "按大意或意图起草回复。本机模型可参考来信。草稿由你确认和发送。",
             Self::Document => "翻译文档或字幕，保留段落结构与时间轴。PDF 导出为 Markdown。",
             Self::Qr => "在本机读取二维码内容。示例图片中的文字是 RiboTran。",
             Self::Card => "把原文与译文排成一张双语 PNG 分享卡。",

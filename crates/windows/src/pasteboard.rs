@@ -6,13 +6,16 @@
 //! clipboard API. That keeps the user's original clipboard intact when RiboTran uses
 //! Ctrl+C to read a selection that UI Automation could not expose.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, SetLastError,
+};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DeleteObject, HGDIOBJ};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -22,18 +25,71 @@ use windows::Win32::System::Ole::{
     CF_GDIOBJFIRST, CF_GDIOBJLAST, CF_METAFILEPICT, CF_OWNERDISPLAY, CF_PALETTE, CF_PRIVATEFIRST,
     CF_PRIVATELAST, CF_UNICODETEXT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, LR_CREATEDIBSECTION};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyImage, CreateWindowExW, DestroyWindow, HWND_MESSAGE, IMAGE_BITMAP, LR_CREATEDIBSECTION,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+use windows::core::{PCWSTR, w};
 
 use crate::keys;
 
-fn open_clipboard() -> bool {
-    for _ in 0..40 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+// Serialize synthetic copies and temporary writes. Copying over a staged paste
+// would restore the draft under a new sequence and orphan the user's snapshot.
+static STAGED_PASTE: Mutex<Option<isize>> = Mutex::new(None);
+
+// EmptyClipboard assigns the owner supplied to OpenClipboard. With a null owner,
+// SetClipboardData can fail after the original data was already emptied.
+// Use our own message-only window on the calling thread for writes. All handles
+// are rendered eagerly, so the window can be destroyed after CloseClipboard.
+struct ClipboardLock(Option<HWND>);
+
+impl ClipboardLock {
+    fn read() -> Option<Self> {
+        Self::open(None)
     }
-    false
+
+    fn write() -> Option<Self> {
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .ok()?;
+        Self::open(Some(window))
+    }
+
+    fn open(owner: Option<HWND>) -> Option<Self> {
+        for _ in 0..40 {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
+                return Some(Self(owner));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(window) = owner {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        None
+    }
+}
+
+impl Drop for ClipboardLock {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+        if let Some(window) = self.0 {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+    }
 }
 
 fn global_bytes(handle: HANDLE) -> Option<Vec<u8>> {
@@ -83,29 +139,52 @@ fn is_non_global_format(format: u32) -> bool {
         || (CF_GDIOBJFIRST.0 as u32..=CF_GDIOBJLAST.0 as u32).contains(&format)
 }
 
-// A newer clipboard entry may supersede a snapshot before it is restored.
-#[derive(Debug)]
-struct Bitmap(std::cell::Cell<Option<isize>>);
-
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        if let Some(raw) = self.0.take() {
-            // SAFETY: CopyImage created a private bitmap that was never handed back.
-            let _ = unsafe { DeleteObject(HGDIOBJ(raw as *mut core::ffi::c_void)) };
-        }
-    }
-}
-
-#[derive(Debug)]
-enum Payload {
-    Global(Vec<u8>),
-    Bitmap(Bitmap),
-}
-
+// Stage an independent handle for every format before allowing a temporary
+// write. Restore transfers each handle to Windows exactly once. If the user
+// copies something new first, we still own and must free these handles.
 #[derive(Debug)]
 struct ClipboardItem {
     format: u32,
-    payload: Payload,
+    raw: std::cell::Cell<Option<isize>>,
+}
+
+impl ClipboardItem {
+    fn from_bytes(format: u32, bytes: &[u8]) -> Option<Self> {
+        if format == 0 {
+            return None;
+        }
+        Some(Self {
+            format,
+            raw: Some(alloc_global(bytes)?.0 as isize).into(),
+        })
+    }
+
+    fn transfer(&self, _lock: &ClipboardLock) -> bool {
+        let Some(raw) = self.raw.get() else {
+            return false;
+        };
+        let handle = HANDLE(raw as *mut core::ffi::c_void);
+        if unsafe { SetClipboardData(self.format, Some(handle)) }.is_err() {
+            return false;
+        }
+        self.raw.set(None);
+        true
+    }
+}
+
+impl Drop for ClipboardItem {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            let pointer = raw as *mut core::ffi::c_void;
+            if self.format == CF_BITMAP.0 as u32 {
+                // SAFETY: CopyImage created a private bitmap.
+                let _ = unsafe { DeleteObject(HGDIOBJ(pointer)) };
+            } else {
+                // SAFETY: Only copies allocated with GlobalAlloc enter this branch.
+                let _ = unsafe { GlobalFree(Some(HGLOBAL(pointer))) };
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -117,22 +196,24 @@ pub struct PasteboardSnapshot {
 
 impl PasteboardSnapshot {
     pub fn take() -> Self {
-        if !open_clipboard() {
+        let Some(_lock) = ClipboardLock::read() else {
             return Self {
                 change_count: change_count(),
                 captured: false,
                 items: Vec::new(),
             };
-        }
-        let change_count = change_count();
+        };
+        let observed = change_count();
         let mut items = Vec::new();
         let mut format = 0u32;
-        loop {
+        let captured = loop {
+            // EnumClipboardFormats uses zero for both end-of-list and error.
+            unsafe { SetLastError(ERROR_SUCCESS) };
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
-                break;
+                break unsafe { GetLastError() } == ERROR_SUCCESS && change_count() == observed;
             }
-            let payload = match format {
+            let raw = match format {
                 f if f == CF_BITMAP.0 as u32 => {
                     match unsafe { GetClipboardData(CF_BITMAP.0 as u32) }
                         .ok()
@@ -142,7 +223,7 @@ impl PasteboardSnapshot {
                             unsafe { CopyImage(handle, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION) }
                                 .ok()
                                 .filter(|copy| !copy.0.is_null())
-                                .map(|copy| Payload::Bitmap(Bitmap(Some(copy.0 as isize).into())))
+                                .map(|copy| copy.0 as isize)
                         }
                         None => None,
                     }
@@ -155,18 +236,31 @@ impl PasteboardSnapshot {
                 _ => unsafe { GetClipboardData(format) }
                     .ok()
                     .and_then(global_bytes)
-                    .map(Payload::Global),
+                    .and_then(|bytes| alloc_global(&bytes))
+                    .map(|global| global.0 as isize),
             };
-            if let Some(payload) = payload {
-                items.push(ClipboardItem { format, payload });
-            }
-        }
-        let _ = unsafe { CloseClipboard() };
+            let Some(raw) = raw else {
+                // Never discard an unsupported or inaccessible representation.
+                break false;
+            };
+            items.push(ClipboardItem {
+                format,
+                raw: Some(raw).into(),
+            });
+        };
         Self {
-            change_count,
-            captured: true,
+            change_count: observed,
+            captured,
             items,
         }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.captured && self.items.iter().all(|item| item.raw.get().is_some())
+    }
+
+    fn can_copy(&self, current: isize, staged: Option<isize>) -> bool {
+        self.is_complete() && self.change_count == current && staged != Some(current)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -178,41 +272,24 @@ impl PasteboardSnapshot {
     }
 
     fn restore_matching(&self, expected: Option<isize>) -> bool {
-        if !self.captured || !open_clipboard() {
+        if !self.is_complete() {
             return false;
         }
+        let Some(lock) = ClipboardLock::write() else {
+            return false;
+        };
         // Compare under the clipboard lock, including after any OpenClipboard retries.
-        if expected.is_some_and(|count| change_count() != count) {
-            let _ = unsafe { CloseClipboard() };
+        if expected.is_some_and(|count| change_count() != count)
+            || unsafe { EmptyClipboard() }.is_err()
+        {
             return false;
         }
-        if unsafe { EmptyClipboard() }.is_err() {
-            let _ = unsafe { CloseClipboard() };
-            return false;
-        }
+        let mut restored = true;
         for item in &self.items {
-            match &item.payload {
-                Payload::Global(bytes) => {
-                    if let Some(global) = alloc_global(bytes) {
-                        let handle = HANDLE(global.0);
-                        if unsafe { SetClipboardData(item.format, Some(handle)) }.is_err() {
-                            let _ = unsafe { GlobalFree(Some(global)) };
-                        }
-                    }
-                }
-                Payload::Bitmap(bitmap) => {
-                    let Some(raw) = bitmap.0.take() else { continue };
-                    let handle = HANDLE(raw as *mut core::ffi::c_void);
-                    if unsafe { SetClipboardData(CF_BITMAP.0 as u32, Some(handle)) }.is_err() {
-                        unsafe {
-                            let _ = DeleteObject(HGDIOBJ(handle.0));
-                        }
-                    }
-                }
-            }
+            // Continue transferring independent formats after a failure.
+            restored &= item.transfer(&lock);
         }
-        let _ = unsafe { CloseClipboard() };
-        true
+        restored
     }
 }
 
@@ -221,10 +298,8 @@ pub fn change_count() -> isize {
 }
 
 pub fn read_text() -> Option<String> {
-    if !open_clipboard() {
-        return None;
-    }
-    let text = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
+    let _lock = ClipboardLock::read()?;
+    unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
         .ok()
         .and_then(global_bytes)
         .map(|bytes| {
@@ -236,41 +311,51 @@ pub fn read_text() -> Option<String> {
                 .take_while(|unit| *unit != 0)
                 .collect();
             String::from_utf16_lossy(&units)
-        });
-    let _ = unsafe { CloseClipboard() };
-    text
+        })
 }
 
-pub(crate) fn try_write_text(text: &str) -> bool {
+fn write_text_matching(text: &str, expected: Option<isize>) -> Option<(isize, bool)> {
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
     let bytes: Vec<u8> = utf16.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-    if !open_clipboard() {
-        return false;
-    }
-    let mut written = false;
-    if unsafe { EmptyClipboard() }.is_ok()
-        && let Some(global) = alloc_global(&bytes)
+    let text = ClipboardItem::from_bytes(CF_UNICODETEXT.0 as u32, &bytes)?;
+    // Windows honors this marker for both history and cross-device sync.
+    // Prepare it before opening the clipboard and transfer it before the
+    // temporary draft. Explicit copies keep the user's normal settings.
+    let exclusion = if expected.is_some() {
+        let format =
+            unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+        Some(ClipboardItem::from_bytes(format, &0u32.to_le_bytes())?)
+    } else {
+        None
+    };
+    let lock = ClipboardLock::write()?;
+    // Check under the clipboard lock after any OpenClipboard retries. A user
+    // copy can occur while we wait or while the UTF-16 data is being prepared.
+    if expected.is_some_and(|count| count != change_count()) || unsafe { EmptyClipboard() }.is_err()
     {
-        let handle = HANDLE(global.0);
-        if unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(handle)) }.is_ok() {
-            written = true;
-        } else {
-            let _ = unsafe { GlobalFree(Some(global)) };
-        }
+        return None;
     }
-    let _ = unsafe { CloseClipboard() };
-    written
+    let written = exclusion.is_none_or(|marker| marker.transfer(&lock)) && text.transfer(&lock);
+    Some((change_count(), written))
+}
+
+/// `None` leaves the clipboard untouched. Once cleared, return the sequence
+/// while we hold the lock even on failure so the caller can roll back.
+pub fn write_text_if_unchanged(text: &str, expected: isize) -> Option<(isize, bool)> {
+    let mut staged = STAGED_PASTE.try_lock().ok()?;
+    let receipt = write_text_matching(text, Some(expected))?;
+    *staged = Some(receipt.0);
+    Some(receipt)
 }
 
 pub fn write_text(text: &str) {
-    let _ = try_write_text(text);
+    let _ = write_text_matching(text, None);
 }
 
 pub fn clear() {
-    if open_clipboard() {
+    if let Some(_lock) = ClipboardLock::write() {
         let _ = unsafe { EmptyClipboard() };
-        let _ = unsafe { CloseClipboard() };
     }
 }
 
@@ -354,18 +439,12 @@ pub fn write_image(png: &[u8], _tiff: &[u8]) {
         )
     });
     dib.extend_from_slice(&bgra);
-    if !open_clipboard() {
-        return;
-    }
-    if unsafe { EmptyClipboard() }.is_ok()
-        && let Some(global) = alloc_global(&dib)
+    if let Some(image) = ClipboardItem::from_bytes(CF_DIB.0 as u32, &dib)
+        && let Some(lock) = ClipboardLock::write()
+        && unsafe { EmptyClipboard() }.is_ok()
     {
-        let handle = HANDLE(global.0);
-        if unsafe { SetClipboardData(CF_DIB.0 as u32, Some(handle)) }.is_err() {
-            let _ = unsafe { GlobalFree(Some(global)) };
-        }
+        image.transfer(&lock);
     }
-    let _ = unsafe { CloseClipboard() };
 }
 
 /// Copy the frontmost application's selection with Ctrl+C, then restore the clipboard.
@@ -373,8 +452,9 @@ pub fn copy_selection() -> Option<String> {
     if keys::secure_input_enabled() {
         return None;
     }
+    let staged = STAGED_PASTE.try_lock().ok()?;
     let snapshot = PasteboardSnapshot::take();
-    if !keys::send_command_c() {
+    if !snapshot.can_copy(change_count(), *staged) || !keys::send_command_c() {
         return None;
     }
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -389,7 +469,9 @@ pub fn copy_selection() -> Option<String> {
     }
     let expected = copied?;
     let text = read_text();
-    restore_if_unchanged(&snapshot, expected);
+    if !restore_if_unchanged(&snapshot, expected) {
+        return None;
+    }
     text.map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
 }
@@ -401,6 +483,20 @@ pub fn restore_if_unchanged(snapshot: &PasteboardSnapshot, expected_change_count
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_copy_waits_for_the_staged_paste_to_change_owner() {
+        let snapshot = PasteboardSnapshot {
+            change_count: 17,
+            captured: true,
+            ..Default::default()
+        };
+        assert!(!snapshot.can_copy(17, Some(17)));
+        assert!(!snapshot.can_copy(18, Some(17)));
+        assert!(snapshot.can_copy(17, Some(16)));
+        assert!(snapshot.can_copy(17, None));
+        assert!(!PasteboardSnapshot::default().can_copy(0, None));
+    }
 
     #[test]
     fn skips_non_global_gdi_and_private_clipboard_formats() {
@@ -427,6 +523,21 @@ mod tests {
     #[test]
     fn uncaptured_snapshot_does_not_overwrite_clipboard() {
         let snapshot = PasteboardSnapshot::default();
+        assert!(!snapshot.is_complete());
         assert!(!snapshot.restore_matching(None));
+    }
+
+    #[test]
+    fn a_transferred_handle_cannot_be_restored_twice() {
+        let mut snapshot = PasteboardSnapshot {
+            captured: true,
+            ..Default::default()
+        };
+        assert!(snapshot.is_empty() && snapshot.is_complete());
+        snapshot.items.push(ClipboardItem {
+            format: CF_UNICODETEXT.0 as u32,
+            raw: None.into(),
+        });
+        assert!(!snapshot.is_complete());
     }
 }

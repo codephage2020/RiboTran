@@ -25,7 +25,14 @@ check_release() {
 }
 
 check_signing() {
-  local identities count ready=yes
+  local identities count sdk ready=yes
+  if sdk=$(xcrun --show-sdk-path) &&
+     [[ -d "$sdk/System/Library/Frameworks/FoundationModels.framework" ]]; then
+    report 'Foundation Models SDK available for RiboReading'
+  else
+    report 'Public packages require a macOS 26+ SDK with Foundation Models'
+    ready=no
+  fi
   if xcrun --find notarytool >/dev/null 2>&1 && xcrun --find stapler >/dev/null 2>&1; then
     report 'Apple notarization tools available'
   else
@@ -132,6 +139,10 @@ case "${1:-}" in
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     python3 scripts/test-pages.py
+    python3 scripts/test-language.py --validate
+    python3 scripts/test-language.py --context --validate
+    python3 scripts/test-language.py --fidelity --validate
+    python3 scripts/test-language.py --appraisal --validate
     python3 scripts/test-release.py
     node --test scripts/test-*.cjs
     node --check pages/main.js

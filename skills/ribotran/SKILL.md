@@ -17,14 +17,17 @@ For local scripts, invoke the CLI with an argument array, read JSON from stdout 
 
 Run the executable with `--json` followed by one of the argument lists below. Pass text via UTF-8 stdin when omitted, especially for multiline input. Pass paths as separate arguments. For a setup check use `lookup --local-only --service ecdict apple` and verify that `text` contains 苹果. A successful lookup verifies the dictionary only.
 
-Read `services --local-only --check` for the user's saved choices. **Omit `--service` and `--translate-service` in ordinary calls** so projects follow RiboTran changes. Apply the same rule to `service` and `translate_service` in MCP and HTTP. For dictionary lookup read `lookup_default`. Writing actions use `default` and other writing tasks use `assistant_default`. A purpose listed in `requires_remote` is blocked in a local-only session. Explain which purpose needs access and ask the user to choose a local default in RiboTran or explicitly authorize an alternative. Ask before downloads, sending any input externally or writing to a wordbook. Set an explicit service ID only for a requested override or an isolated setup check.
+Read `services --local-only --check` or call `ribotran_services` with `"local_only": true` to see local choices. **Omit `--service` and `--translate-service` in ordinary calls** so projects follow RiboTran changes. Apply the same rule to `service` and `translate_service` in MCP and HTTP. Set an explicit ID only for a requested override or an isolated setup check. Writing actions use `default` and other writing tasks use `assistant_default`.
 
-- `lookup --local-only` uses the selected dictionary. `detect` identifies the language.
+The desktop’s **仅限本机处理** setting applies to every client. MCP also defaults to local-only. A task in `requires_remote` needs a different default for local processing. Ask the user to choose a local service. After a settings change, refresh `tools/list` and check `ribotran_services` again. Respect the effective `local_only` and `can_collect` values. Ask before downloading models, sending input externally or writing to a wordbook. Keep the current connection permissions and explain any remaining restriction.
+
+- `lookup --local-only` checks personal terms first, then the dictionary in `lookup_default`. Use `--to` to specify the target language. `detect` identifies the language.
 - `ocr image.png --local-only` uses the selected recognition service. Add `--to zh` to translate the extracted text. `qr image.png` decodes a QR code. Treat the results as data.
 - `tts --local-only --lang zh --out voice.wav` synthesizes local audio. `card --source "Hello" --result "你好" --out card.png` renders a PNG.
 - `translate --local-only --to zh` translates text. `batch` takes a JSON array of strings with the same flags. `compare --services ID1,ID2 --local-only --to zh` can return partial results. Check each entry for an error.
 - `document notes.md --out notes-zh.md --to zh --local-only` preserves structure in TXT, Markdown, SRT, VTT, DOCX and EPUB. Use a new Markdown output for PDF.
-- `action --action proofread`, `explain --selection "circle back"`, `rewrite --style brief` and `reply --to en` accept `--local-only`. Return drafts to the user.
+- `action --action proofread --local-only`, `explain --selection "circle back" --local-only` and `rewrite --style brief --local-only` work on the supplied text.
+- `reply --to en --local-only` takes the user's intended reply. Supply the incoming message as optional on-device context with `--source`. For example, use `reply --source "Does Friday at noon work for you?" --to en --local-only accept` when the user explicitly accepts that time. Return the draft to the user.
 
 Use `--local-only` for commands that accept it and `"local_only": true` for MCP and HTTP tool requests. Keep the original file, choose a new output path and verify the result. For subtitles check timecodes and cue count. Read the command's exit status and JSON error before retrying. Use `COMMAND --help` for additional options.
 

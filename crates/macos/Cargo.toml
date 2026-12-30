@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+# AppKit requires the main thread, including for an offscreen NSView.
+[[test]]
+name = "accessibility"
+harness = false
+
 [target.'cfg(target_os = "macos")'.dependencies]
 thiserror.workspace = true
 image.workspace = true
@@ -21,6 +26,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSValue",
     "NSGeometry",
+    "NSObjCRuntime",
     "NSRange",
     "NSURL",
     "NSEnumerator",

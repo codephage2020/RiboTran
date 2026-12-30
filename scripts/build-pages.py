@@ -127,10 +127,10 @@ def local_downloads(version):
         raise ValueError("Expected a local version such as 0.1.0")
     downloads = {}
     for platform, _, _, suffix in PACKAGES:
-        if platform == "browser":
-            continue
+        # Local and release builds share the same extension archive name.
         stem, ext = suffix.rsplit(".", 1)
-        name = f"RiboTran-{version}-{stem}-local.{ext}"
+        marker = "" if platform == "browser" else "-local"
+        name = f"RiboTran-{version}-{stem}{marker}.{ext}"
         package = ROOT / "build/dist" / name
         if not package.exists():
             continue
@@ -141,7 +141,7 @@ def local_downloads(version):
         digest = package_checksum(name, checksum.read_text(encoding="ascii"))
         verify_package(package.as_uri(), package.stat().st_size, digest)
         downloads[suffix] = "../dist/" + name
-    if not downloads:
+    if not any(suffix in downloads for platform, _, _, suffix in PACKAGES if platform != "browser"):
         raise ValueError("No local desktop package for " + version)
     return downloads
 
@@ -207,7 +207,8 @@ def build(release=None, *, local_version=None):
     for name, source in assets.items():
         shutil.copyfile(source, OUTPUT / name)
     (OUTPUT / "index.html").write_text(page, encoding="utf-8")
-    print("Built", OUTPUT / "index.html", release[0] if release else "(offline preview)")
+    label = f"(local preview {local_version})" if local_version else "(offline preview)"
+    print("Built", OUTPUT / "index.html", release[0] if release else label)
 
 
 def source_archive():
@@ -229,7 +230,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--repository", type=repository, help="owner/public-distribution-repo")
-    source.add_argument("--local-version", help="Preview verified -local desktop packages from build/dist")
+    source.add_argument("--local-version", help="Preview verified local desktop packages and optional browser extension from build/dist")
     parser.add_argument("--tag", help="Require this tag to be the latest public release")
     parser.add_argument("--source-zip", action="store_true",
                         help="Also archive the Pages sources and build scripts")

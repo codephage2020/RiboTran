@@ -17,6 +17,7 @@ case "$mode" in
     suffix="" ;;
   *) echo "usage: scripts/package-macos.sh [local|public]" >&2; exit 64 ;;
 esac
+python3 -B scripts/release.py version
 cargo fmt --all -- --check
 cargo test --workspace --locked
 for script in packaging/browser-extension/*.js; do node --check "$script"; done
@@ -35,6 +36,7 @@ fi
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 test "$("$binary" --version)" = "ribotran $version"
 arch=$(lipo -archs "$binary" | tr ' ' '-')
+[ "$arch" = arm64 ] || { echo 'Expected an Apple silicon application' >&2; exit 1; }
 mkdir -p build
 stage=$(mktemp -d "$PWD/build/dist.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -67,11 +69,9 @@ if response.get("status") != "Accepted":
     sys.exit("Apple notarization failed. Check notarytool log for " + str(response.get("id")))
 PY
   xcrun stapler staple "$stage/$dmg"
-  xcrun stapler validate "$stage/$dmg"
-  spctl --assess --type open --context context:primary-signature "$stage/$dmg"
 fi
-hdiutil verify -quiet "$stage/$dmg"
 (cd "$stage" && shasum -a 256 "$dmg" > "$dmg.sha256" && shasum -a 256 "$ext" > "$ext.sha256")
+python3 -B scripts/release.py verify "$stage" --mode "$mode"
 mkdir -p build/dist
 mv "$stage/$dmg" "$stage/$ext" "$stage/$dmg.sha256" "$stage/$ext.sha256" build/dist/
 (cd build/dist && shasum -a 256 -c "$dmg.sha256" "$ext.sha256")

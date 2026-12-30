@@ -51,6 +51,121 @@ fn settings_for(endpoint: String) -> Settings {
 }
 
 #[test]
+fn model_diagnostics_hide_credentials_without_changing_the_request() {
+    let content = "echo key-primary api-from-query token-from-header private-from-body";
+    let json = format!(r#"{{"choices":[{{"message":{{"content":"{content}"}}}}]}}"#);
+    let sse = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let error = format!(r#"{{"error":{{"message":"{content}"}}}}"#);
+    for (status, mime, payload) in [
+        ("200 OK", "application/json", json),
+        ("200 OK", "text/event-stream", sse),
+        ("400 Bad Request", "application/json", error),
+    ] {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let (endpoint, server) = spawn_server(response.into_bytes());
+        let mut settings = settings_for(format!("{endpoint}?key=api-from-query&version=preview"));
+        settings
+            .model
+            .headers
+            .insert("X-Custom-Token".into(), "token-from-header".into());
+        settings.model.body.insert(
+            "options".into(),
+            serde_json::json!([{
+                "clientSecret":"private-from-body", "password":42, "max_tokens":123,
+                "note":"echo private-from-body",
+            }]),
+        );
+        let report = provider::check(&settings, "key-primary");
+        let sent = server.join().unwrap();
+        assert!(sent.contains("private-from-body"));
+        assert_eq!(report.ok, status.starts_with("200"));
+        assert_eq!(report.endpoint, endpoint);
+        assert_eq!(report.url, endpoint);
+        let options = &report.body.as_ref().unwrap()["options"][0];
+        assert_eq!(options["max_tokens"], 123);
+        assert_eq!(options["password"], "••••");
+        assert_eq!(options["clientSecret"], "••••");
+        let shown = format!("{report:?}");
+        for secret in content.split_whitespace().skip(1) {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_revoked_policy_stops_a_queued_model_check() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut settings = settings_for(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let cancel = AtomicBool::new(true);
+    let report = provider::check_with_cancel(&settings, "", &cancel);
+    assert!(matches!(
+        report.error,
+        Some(provider::ModelError::Cancelled)
+    ));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    settings.local_only = true;
+    settings.model.endpoint = "https://user:describe-me@example.net/v1?key=query-value#frag".into();
+    let blocked = provider::check(&settings, "");
+    assert!(!blocked.ok);
+    assert_eq!(blocked.endpoint, "https://example.net/v1");
+    assert!(blocked.url.is_empty());
+}
+
+#[test]
+fn redirect_responses_stop_model_and_webhook_posts_at_the_selected_endpoint() {
+    use ribotran_core::service::{ServiceEntry, ServiceKind, definition};
+    use ribotran_core::translate::{NoSecrets, ServiceError};
+
+    // The loopback listener accepts one request. Replaying to the relative
+    // location would fail with a transport error instead of the original 3xx.
+    for status in [307, 308] {
+        let body = "private-redirect-body";
+        let response = format!(
+            "HTTP/1.1 {status} Redirect\r\nLocation: /other?key=private-redirect-target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes();
+        let (endpoint, server) = spawn_server(response.clone());
+        let mut settings = settings_for(endpoint);
+        settings.model.auth = Some(ModelAuthentication::Bearer);
+        let report = provider::check(&settings, "sample-model-key");
+        assert!(server.join().unwrap().contains("hello"));
+        let error = report.error.unwrap();
+        assert_eq!(error.status_code(), Some(status));
+        assert!(error.explanation().contains("最终地址"));
+        assert!(error.reason().contains("最终地址"));
+        assert_eq!(report.status, Some(status));
+        assert!(report.transcript.is_empty());
+        assert!(!format!("{error:?}").contains("private-redirect"));
+
+        let (endpoint, server) = spawn_server(response);
+        let def = definition(ServiceKind::Collection, "webhook").unwrap();
+        let mut entry = ServiceEntry::new(def.kind, def.id);
+        entry.options.insert("endpoint".into(), endpoint);
+        let error = ribotran_core::collection::collect(def, &entry, &NoSecrets, "hello", "你好")
+            .unwrap_err();
+        assert!(server.join().unwrap().contains("hello"));
+        assert!(error.explanation().contains("最终地址"));
+        assert_eq!(
+            error,
+            ServiceError::Http {
+                status,
+                body: String::new()
+            }
+        );
+    }
+}
+
+#[test]
 fn streams_a_chat_completion_reply() {
     let body = concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
@@ -515,6 +630,34 @@ mod local_models {
             assert_eq!(err.explanation().contains("停止"), cancelled);
         }
         assert!(runtime.worker.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_weekday_retry_keeps_the_original_input_and_stays_on_the_same_service() {
+        let wrong = br#"{"message":{"content":"Next Tuesday afternoon."},"done":true}"#;
+        let right = br#"{"message":{"content":"Next Monday afternoon."},"done":true}"#;
+        let source = "下周一下午。";
+        for (outcome, correct) in [(right.as_slice(), true), (wrong.as_slice(), false)] {
+            let runtime = Runtime::new(vec![
+                ("get /api/tags ", QWEN.as_bytes()),
+                ("post /api/chat ", wrong),
+                ("post /api/chat ", outcome),
+            ]);
+            let (def, entry) = runtime.service(ServiceKind::Translate, "qwen3");
+            let result =
+                translate::translate(def, &entry, &NoSecrets, source, Lang::ZhCn, Lang::En);
+            if correct {
+                assert_eq!(result.unwrap().text, "Next Monday afternoon.");
+            } else {
+                assert!(result.unwrap_err().to_string().contains("星期"));
+            }
+            let requests = runtime.worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["model"], requests[1]["model"]);
+            let retry = &requests[1]["messages"];
+            assert!(retry[0]["content"].as_str().unwrap().contains("Monday"));
+            assert_eq!(retry[1]["content"], source);
+        }
     }
 
     #[test]

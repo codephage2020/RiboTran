@@ -18,6 +18,36 @@ node --test scripts/test-stage-release.cjs
 
 核对工作区、锁文件、Info.plist、扩展清单和版本说明中的版本号。更新[使用指南](usage.md)、[接入指南](integrations.md)、Windows 随包说明、官网和仓库简介。确认版本说明内的链接在 GitHub Release 中也能直接打开。
 
+### 内测验收
+
+记录候选提交、系统版本、模型、语言对和包的 SHA-256。完成[工作消息回归](development.md#工作消息回归)，逐项复核漏句、反义、数字、时间、分工和承诺。自动检查、人工判读和真机操作分别记录。
+
+#### 复验候选包
+
+在[本地打包](development.md#本地打包)所用的仓库根目录执行，保留同批次的包和 `.sha256` 文件。Mac 的 `RIBOTRAN_BUILD_DIR` 指向生成该 DMG 的 `RiboTran.app` 所在目录。[验证脚本](../scripts/release.py)只读挂载镜像，逐项比对应用文件和执行权限，检查架构、签名、安装链接和扩展 ZIP，结束后卸载。
+
+```sh
+RIBOTRAN_BUILD_DIR="$PWD/build/review-macos" python3 -B scripts/release.py verify build/dist --mode local
+```
+
+Windows 使用已登录、解锁的 x64 桌面，准备系统 OCR 语言包和语音。用 PowerShell 5.1 或 7 验证可信的本地 ZIP。[测试脚本](../scripts/test-windows.ps1)解压后用临时配置验证本机限制、查词、术语、回复、Markdown 导出、OCR 和 WAV。最后主屏短暂出现白底与浮窗，请保持无遮挡。
+
+```powershell
+.\scripts\test-windows.ps1 -Zip .\build\dist\RiboTran-0.1.0-Windows-x64-local.zip
+```
+
+复验正式包时，Mac 改用对应的构建目录、原签名身份 `RIBOTRAN_CODESIGN_IDENTITY` 和 `--mode public`，核对开发者身份、时间戳、强化运行时、公证票据和 Gatekeeper。Windows 指定去掉 `-local` 后缀的正式 ZIP，脚本会检查 Authenticode 签名和时间戳。上述复验命令只检查现有产物。
+
+#### 真机操作
+
+1. 在独立测试账户首次启动，一分钟内完成第一次查词或翻译。开启「仅限本机处理」，用模拟服务确认混合翻译、截图、朗读和 Agent 的外发次数为零。
+2. 准备可用的写作模型。在系统文本编辑器和浏览器输入框分别写两遍 `We is ready.`，剪贴板放入测试标记。选中第一处，按 `⌥F` / `Ctrl+Alt+F`，在对照页按 `Esc`，检查原文保持完整。再次生成后按 `⌘Enter` / `Ctrl+Enter`，核对仅第一处替换一次，剪贴板标记保留。
+3. 分别在生成时改选第二处、切换窗口、再次按润色键取消，并在 Mac 上用未授予辅助功能权限的环境测试。两处原文和剪贴板都应保持原状。选区无法核实时另测「复制草稿」。另存文件时核对链接、字幕时间轴和源文件校验值。
+4. 在 Mac 测试账户开启 VoiceOver。按 VoiceOver 修饰键配合左右方向键浏览，配合空格激活。听取原文输入框和对照页的「原文」「改写」、风险提示、「保留原文」「替换选区」。记录实际播报和操作后的焦点。用虚构密钥确认隐藏字段只播报遮蔽信息，结束后恢复原读屏设置。
+5. 重复开关浮窗、翻译长文档并中途停止，记录首次响应、P50、P95、峰值与空闲后内存。保留失败请求和复现条件。
+
+建议邀请 20 位经常处理双语工作消息的自愿体验者连续试用两周。按参与者自愿提供的匿名计数，记录首分钟成功人数、草稿采用数与生成数、首日完成任务者中第七天仍使用的人数，以及同一周同时使用桌面和 Agent 的人数。展示人数及分母，标出失访。只收必要计数，保留消息、截图和密钥在参与者本机。另行询问购买意愿和可接受价格，将访谈反馈与实际购买分开统计。
+
 ### 预先准备发布说明
 
 可以先保存一个 `v0.1.0` 草稿，目标指向完整的 `main` 提交号，标题为「RiboTran 0.1.0 · 待签名与校验」。勾选预发布标记，保持草稿，附件留空。正文使用下列命令输出的内容。正式上传会逐项核对提交、正文、草稿状态和附件摘要。
@@ -26,7 +56,9 @@ node --test scripts/test-stage-release.cjs
 node -p "require('./scripts/stage-release.cjs').releaseNotes('0.1.0')"
 ```
 
-正式 `draft` 工作流可以接续同一提交的草稿。六份附件校验完成后，工作流会去掉标题后缀和预发布标记，仍由维护者手动公开。若代码或正文改变，先核对新提交与原草稿，重新验证受影响的平台。`preview` 使用按提交区分的独立标签，只用于演练。
+正式 `draft` 工作流只接续目标提交和正文相符的草稿。六份附件校验完成后，工作流会去掉标题后缀和预发布标记，仍由维护者手动公开。`preview` 使用按提交区分的独立标签，只用于演练。
+
+**已有草稿指向旧提交时**，先留存原草稿 ID、提交、正文和附件清单，核对新 `main` 的完整 SHA 和双机验收结果。只有同名草稿唯一、仍标记待签名和预发布、附件为空且 Git 标签尚未创建时，才由维护者确认后编辑原草稿。保留 `tag_name`、标题、`draft=true` 和 `prerelease=true`，更新 `target_commitish` 与正文。保存后回读全部字段、附件数和远端 `main`，逐项一致再运行 `draft`。已有附件或标签时保留现场，按原提交核查。
 
 ## 选择一次构建
 
@@ -71,7 +103,7 @@ xcrun notarytool store-credentials RiboTran --apple-id "你的 Apple 账号邮�
 
 排查某个平台的签名问题时，可在对应设备上直接运行打包脚本。以下命令会使用本机签名身份，macOS 会向 Apple 提交公证，Windows 会请求时间戳。输出保存在 `build/dist/`，上传草稿由上面的工作流完成。
 
-macOS 需要 Xcode 中的 `notarytool` 和 `stapler`，把示例身份替换为钥匙串中的完整证书名称。
+macOS 正式包需要含 Foundation Models 的 macOS 26 或更新 SDK，以及 Xcode 的 `notarytool` 和 `stapler`。把示例身份替换为钥匙串中的完整证书名称。
 
 ```sh
 RIBOTRAN_BUILD_DIR="$PWD/build/ci-public" \
@@ -101,6 +133,12 @@ Pages 来源为 GitHub Actions。`github-pages` 环境的分支规则允许 `mai
 - 两端在作业开始前用本地钩子验证所有者、仓库、事件、分支、提交和工作流摘要。第一步通过 GitHub API 再次检查仓库、拉取请求开关和 `main`。仓库变量 `RIBOTRAN_REQUIRE_GUARD` 设为 `true`。工作流依赖的 GitHub Actions 固定到完整提交号。
 - 迁机前，在仓库 Actions Secrets 中更新 `RIBOTRAN_MASK_MAC_DEVICE`、`RIBOTRAN_MASK_MAC_DIR`、`RIBOTRAN_MASK_MAC_TEMP`、`RIBOTRAN_MASK_WIN_DEVICE`、`RIBOTRAN_MASK_WIN_DIR`。分别填写对应运行器日志中的机器名、用户主目录，以及 Mac 临时目录中该用户专属的随机目录名。首次运行后复查日志脱敏。
 - 机器需联网并登录运行账户。[运行器列表](https://github.com/codephage2020/RiboTran/settings/actions/runners) 中的 **Idle** 表示空闲。最近的测试包在 Mac 的 `~/Library/RiboTran-CI/artifacts/latest` 和 Windows 的 `%LOCALAPPDATA%\RiboTran-CI\artifacts\latest`。
+
+### Windows 运行器排障
+
+- **Offline，作业仍在排队**。在运行账户确认 `Runner.Listener` 已启动。用 `Resolve-DnsName` 检查 `github.com`、`api.github.com` 和 `raw.githubusercontent.com`，核对监听器日志中的服务主机及 HTTPS 连通性。使用代理时分别核对系统设置、进程环境和运行器 `.env`，确认代理端口可用。恢复连接后检查运行器是否上线。
+- **已接单，在 Set up runner 报 GitHub workflow unavailable**。[本地钩子](../scripts/runner-guard.cjs)依次从原始文件服务和 API 读取指定提交的工作流。Windows 钩子仅在设置 `HTTPS_PROXY` 时启用 Node 环境代理。核对运行账户的代理、`NO_PROXY` 和两条 HTTPS 路径。该提示合并了连接失败和 HTTP 错误，具体原因以本机诊断为准。
+- **工作流摘要变化**。保留钩子和所有者校验，按下节核准本机副本。若仅是 `main` 前进，则复核新 SHA 后重新发起。分享诊断时隐去本机路径、代理地址和凭据。
 
 ### 核准工作流变更
 

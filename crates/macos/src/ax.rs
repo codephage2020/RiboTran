@@ -154,7 +154,7 @@ pub fn selection_bar_probe(pid: i32, restore_paragraphs: bool) -> SelectionProbe
         return SelectionProbe::Empty;
     };
     unsafe { focused.set_messaging_timeout(0.15) };
-    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+    if !can_read_text(focused) {
         return SelectionProbe::Empty;
     }
     // WebKit can expose the selection only via text markers. Chromium may
@@ -345,15 +345,16 @@ pub fn read_selection(pid: i32) -> SelectionAnswer {
     unsafe { application.set_messaging_timeout(0.1) };
     enable_accessibility(&application);
 
-    let Ok(focused_value) = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) else {
-        return SelectionAnswer::Unreadable(AXError::CannotComplete.0);
+    let focused_value = match copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) {
+        Ok(value) => value,
+        Err(error) => return unreadable(error),
     };
     let Some(focused) = focused_value.downcast_ref::<AXUIElement>() else {
-        return SelectionAnswer::Unreadable(AXError::IllegalArgument.0);
+        return SelectionAnswer::Withheld;
     };
     unsafe { focused.set_messaging_timeout(0.1) };
 
-    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+    if !can_read_text(focused) {
         return SelectionAnswer::Withheld;
     }
     match copy_attribute(focused, AX_SELECTED_TEXT) {
@@ -365,34 +366,188 @@ pub fn read_selection(pid: i32) -> SelectionAnswer {
                     None => SelectionAnswer::NothingSelected(string_attribute(focused, AX_VALUE)),
                 }
             }
-            None => SelectionAnswer::Unreadable(AXError::IllegalArgument.0),
+            None => SelectionAnswer::Withheld,
         },
         Err(error) if error == AXError::NoValue => {
             SelectionAnswer::NothingSelected(string_attribute(focused, AX_VALUE))
         }
-        Err(error) => SelectionAnswer::Unreadable(error.0),
+        Err(error) => unreadable(error),
     }
 }
 
-/// Replace the selection in the focused element directly, when the application allows it.
-pub fn replace_selected_text(pid: i32, text: &str) -> bool {
-    let application = unsafe { AXUIElement::new_application(pid) };
-    unsafe { application.set_messaging_timeout(0.2) };
-    let Ok(focused_value) = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) else {
-        return false;
-    };
-    let Some(focused) = focused_value.downcast_ref::<AXUIElement>() else {
-        return false;
-    };
-    unsafe { focused.set_messaging_timeout(0.2) };
-    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
-        return false;
+fn unreadable(error: AXError) -> SelectionAnswer {
+    match error {
+        AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented => {
+            SelectionAnswer::Unreadable(error.0)
+        }
+        _ => SelectionAnswer::Withheld,
     }
-    let value = CFString::from_str(text);
-    unsafe {
-        focused.set_attribute_value(&CFString::from_static_str(AX_SELECTED_TEXT), &value)
-            == AXError::Success
+}
+
+// AXSubrole is optional. A failed request or an unexpected type is different
+// from an application explicitly reporting that it has no subrole.
+fn can_read_text(element: &AXUIElement) -> bool {
+    readable_subrole(copy_attribute(element, AX_SUBROLE))
+}
+
+fn readable_subrole(value: Result<CFRetained<CFType>, AXError>) -> bool {
+    match value {
+        Ok(value) => value
+            .downcast_ref::<CFString>()
+            .is_some_and(|v| v.to_string() != AX_SECURE_TEXT_FIELD),
+        Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => true,
+        Err(_) => false,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// The host accepted the write. Verify the buffer separately.
+    Written,
+    /// The host explicitly lacks direct write support. Paste may be tried.
+    Unsupported,
+    /// The write may have arrived. Never submit a second write.
+    Uncertain,
+    /// Focus, permissions or target validity changed. Stop here.
+    Unavailable,
+}
+
+fn write_selection(
+    support: Result<bool, AXError>,
+    current: impl FnOnce() -> bool,
+    write: impl FnOnce() -> AXError,
+) -> Replacement {
+    let direct = match support {
+        Ok(writable) => writable,
+        Err(AXError::AttributeUnsupported | AXError::NotImplemented) => false,
+        Err(_) => return Replacement::Unavailable,
+    };
+    if !current() {
+        return Replacement::Unavailable;
+    }
+    if !direct {
+        return Replacement::Unsupported;
+    }
+    match write() {
+        AXError::Success => Replacement::Written,
+        AXError::APIDisabled | AXError::InvalidUIElement | AXError::IllegalArgument => {
+            Replacement::Unavailable
+        }
+        _ => Replacement::Uncertain,
+    }
+}
+
+fn selected_range(value: &AXValue, text: &str) -> Option<(isize, isize)> {
+    let mut range = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: AXValue writes a CFRange only if its type matches.
+    if !unsafe { value.value(AXValueType::CFRange, NonNull::from(&mut range).cast()) }
+        || range.location < 0
+        || range.length <= 0
+        || range.location.checked_add(range.length).is_none()
+        || text.trim().is_empty()
+        || text.encode_utf16().count() != range.length as usize
+    {
+        return None;
+    }
+    Some((range.location, range.length))
+}
+
+/// A write is tied to the original field and UTF-16 range. Keep the raw text
+/// so boundary whitespace survives a round trip through the writing model.
+pub struct SelectionTarget {
+    field: CFRetained<CFType>,
+    range: (isize, isize),
+    pub text: String,
+    pid: i32,
+}
+
+impl SelectionTarget {
+    pub fn capture(pid: i32) -> Option<Self> {
+        let application = unsafe { AXUIElement::new_application(pid) };
+        unsafe { application.set_messaging_timeout(0.1) };
+        enable_accessibility(&application);
+        let field = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT).ok()?;
+        let focused = field.downcast_ref::<AXUIElement>()?;
+        unsafe { focused.set_messaging_timeout(0.1) };
+        if !can_read_text(focused) {
+            return None;
+        }
+        let text = string_attribute(focused, AX_SELECTED_TEXT)?;
+        let value = copy_attribute(focused, AX_SELECTED_TEXT_RANGE).ok()?;
+        let range = selected_range(value.downcast_ref::<AXValue>()?, &text)?;
+        Some(Self {
+            field,
+            range,
+            text,
+            pid,
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        Self::capture(self.pid).is_some_and(|now| self.same_selection(&now))
+    }
+
+    fn same_selection(&self, now: &Self) -> bool {
+        now.pid == self.pid
+            && now.field == self.field
+            && now.range == self.range
+            && now.text == self.text
+    }
+
+    /// Read the captured field for both halves of a replacement check.
+    pub fn field_text(&self) -> Option<String> {
+        field_value(self.field.downcast_ref::<AXUIElement>()?)
+    }
+
+    pub fn byte_offset(&self, before: &str) -> Option<usize> {
+        let offset = selection_offset(before, self.range.0 as usize)?;
+        before[offset..].starts_with(&self.text).then_some(offset)
+    }
+
+    /// Write to the original field, never to a newly focused element.
+    pub fn replace(&self, text: &str) -> Replacement {
+        let Some(focused) = self.field.downcast_ref::<AXUIElement>() else {
+            return Replacement::Unavailable;
+        };
+        let attribute = CFString::from_static_str(AX_SELECTED_TEXT);
+        let mut writable = 0;
+        // SAFETY: the local flag lives through the synchronous capability query.
+        let status =
+            unsafe { focused.is_attribute_settable(&attribute, NonNull::from(&mut writable)) };
+        let support = if status == AXError::Success {
+            Ok(writable != 0)
+        } else {
+            Err(status)
+        };
+        let value = CFString::from_str(text);
+        write_selection(
+            support,
+            || {
+                self.is_current()
+                    && !crate::keys::secure_input_enabled()
+                    && crate::app::frontmost_pid() == Some(self.pid)
+            },
+            || {
+                // SAFETY: this retained field and the selected string were just rechecked.
+                unsafe { focused.set_attribute_value(&attribute, &value) }
+            },
+        )
+    }
+}
+
+/// AXSelectedTextRange counts UTF-16 code units. A split surrogate or an
+/// out-of-range location cannot identify a selected character.
+fn selection_offset(before: &str, mut units: usize) -> Option<usize> {
+    for (offset, ch) in before.char_indices() {
+        if units == 0 {
+            return Some(offset);
+        }
+        units = units.checked_sub(ch.len_utf16())?;
+    }
+    None
 }
 
 pub fn element_text(pid: i32) -> Option<String> {
@@ -401,7 +556,11 @@ pub fn element_text(pid: i32) -> Option<String> {
     let focused_value = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT).ok()?;
     let focused = focused_value.downcast_ref::<AXUIElement>()?;
     unsafe { focused.set_messaging_timeout(0.15) };
-    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+    field_value(focused)
+}
+
+fn field_value(focused: &AXUIElement) -> Option<String> {
+    if !can_read_text(focused) {
         return None;
     }
     string_attribute(focused, AX_VALUE)
@@ -518,7 +677,7 @@ pub fn paragraph_context_at_position(pid: i32, x: f64, y: f64) -> Option<(AxText
         if role == "AXWindow" {
             window_rect = element_rect(candidate).filter(valid_selection);
         }
-        if string_attribute(candidate, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        if !can_read_text(candidate) {
             return None;
         }
         if block.is_none()
@@ -596,7 +755,7 @@ fn collect_blocks(
     }
     *visited += 1;
     unsafe { element.set_messaging_timeout(0.2) };
-    if string_attribute(element, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+    if !can_read_text(element) {
         return;
     }
     let role = string_attribute(element, AX_ROLE).unwrap_or_default();
@@ -723,6 +882,140 @@ fn rect_from_value(value: &AXValue) -> Option<AxRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native_range(location: isize, length: isize) -> CFRetained<AXValue> {
+        let mut range = CFRange { location, length };
+        // SAFETY: AXValue copies exactly this CFRange before returning.
+        unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) }.unwrap()
+    }
+
+    #[test]
+    fn native_selection_range_requires_a_nonempty_exact_utf16_length() {
+        assert_eq!(selected_range(&native_range(4, 5), " 来🌏 "), Some((4, 5)));
+        for (location, length, text) in [
+            (-1, 1, "中"),
+            (0, -1, "中"),
+            (0, 0, ""),
+            (0, 1, " "),
+            (0, 1, "🌏"),
+            (0, 2, "中"),
+            (isize::MAX, 1, "a"),
+        ] {
+            assert_eq!(selected_range(&native_range(location, length), text), None);
+        }
+    }
+
+    #[test]
+    fn changing_field_process_range_or_content_blocks_even_a_repeated_phrase() {
+        let target = |name: &str, pid, start, text: &str| SelectionTarget {
+            // Opaque CF objects model stable element identities without
+            // targeting a running application or reading any system state.
+            field: CFString::from_str(name).into(),
+            text: text.to_string(),
+            range: (start, text.encode_utf16().count() as isize),
+            pid,
+        };
+        let old = target("memo", 1, 6, "go");
+        assert!(old.same_selection(&target("memo", 1, 6, "go")));
+        assert_eq!(old.byte_offset("会🚆go go"), Some("会🚆go ".len()));
+        assert_eq!(old.byte_offset("会🚆go GO"), None);
+        assert_eq!(old.byte_offset("会🚆go"), None);
+        for changed in [
+            target("memo", 1, 3, "go"),
+            target("memo", 2, 6, "go"),
+            target("memo", 1, 6, "GO"),
+            target("chat", 1, 6, "go"),
+        ] {
+            assert_eq!(
+                write_selection(
+                    Ok(true),
+                    || old.same_selection(&changed),
+                    || panic!("stale target")
+                ),
+                Replacement::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn failed_reads_and_secure_fields_disallow_clipboard_fallback() {
+        assert!(!readable_subrole(Ok(CFString::from_static_str(
+            AX_SECURE_TEXT_FIELD
+        )
+        .into())));
+        assert!(!readable_subrole(Ok(native_range(0, 1).into())));
+        assert!(readable_subrole(Ok(CFString::from_static_str(
+            "AXSearchField"
+        )
+        .into())));
+        for error in [
+            AXError::NoValue,
+            AXError::AttributeUnsupported,
+            AXError::NotImplemented,
+        ] {
+            assert!(readable_subrole(Err(error)));
+            assert_eq!(unreadable(error), SelectionAnswer::Unreadable(error.0));
+        }
+        for error in [
+            AXError::APIDisabled,
+            AXError::CannotComplete,
+            AXError::InvalidUIElement,
+            AXError::Failure,
+        ] {
+            assert!(!readable_subrole(Err(error)));
+            assert_eq!(unreadable(error), SelectionAnswer::Withheld);
+        }
+    }
+
+    #[test]
+    fn only_an_explicitly_unsupported_write_can_use_paste() {
+        for support in [
+            Ok(false),
+            Err(AXError::AttributeUnsupported),
+            Err(AXError::NotImplemented),
+        ] {
+            assert_eq!(
+                write_selection(support, || true, || panic!("direct write unsupported")),
+                Replacement::Unsupported
+            );
+            assert_eq!(
+                write_selection(support, || false, || panic!("stale")),
+                Replacement::Unavailable
+            );
+        }
+        for error in [
+            AXError::APIDisabled,
+            AXError::CannotComplete,
+            AXError::InvalidUIElement,
+            AXError::Failure,
+        ] {
+            assert_eq!(
+                write_selection(Err(error), || true, || panic!("write denied")),
+                Replacement::Unavailable
+            );
+        }
+        for (error, result) in [
+            (AXError::Success, Replacement::Written),
+            (AXError::APIDisabled, Replacement::Unavailable),
+            (AXError::InvalidUIElement, Replacement::Unavailable),
+            (AXError::CannotComplete, Replacement::Uncertain),
+            (AXError::Failure, Replacement::Uncertain),
+            (AXError::AttributeUnsupported, Replacement::Uncertain),
+        ] {
+            assert_eq!(write_selection(Ok(true), || true, || error), result);
+        }
+    }
+
+    #[test]
+    fn selection_offsets_respect_utf16_and_nonempty_ranges() {
+        let value = "会🚆go go";
+        assert_eq!(selection_offset(value, 0), Some(0));
+        assert_eq!(selection_offset(value, 2), None);
+        assert_eq!(selection_offset(value, 3), Some("会🚆".len()));
+        assert_eq!(selection_offset(value, 6), Some("会🚆go ".len()));
+        assert_eq!(selection_offset(value, 8), None);
+        assert_eq!(selection_offset(value, usize::MAX), None);
+    }
 
     #[test]
     fn reconstructs_only_complete_selected_cells_in_document_order() {

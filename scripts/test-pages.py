@@ -121,6 +121,26 @@ class PagesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pages.render(local_version="1.2.3")
 
+    def test_local_extension_link_requires_a_desktop_build_and_verified_checksums(self):
+        with TemporaryDirectory() as temp, patch.object(pages, "ROOT", Path(temp).resolve()):
+            dist = pages.ROOT / "build/dist"
+            dist.mkdir(parents=True)
+            extension = "RiboTran-1.2.3-browser.zip"
+            desktop = "RiboTran-1.2.3-macOS-arm64-local.dmg"
+            for name in (extension, desktop):
+                (dist / name).write_bytes(PAYLOAD)
+                (dist / (name + ".sha256")).write_text(f"{DIGEST}  {name}\n", encoding="ascii")
+                if name == extension:
+                    with self.assertRaisesRegex(ValueError, "No local desktop package"):
+                        pages.render(local_version="1.2.3")
+            preview = pages.render(local_version="1.2.3")
+            self.assertIn(f'href="../dist/{extension}" download', preview)
+            self.assertIn(f'href="../dist/{extension}.sha256"', preview)
+            self.assertNotIn("../dist/", pages.render())
+            (dist / extension).write_bytes(b"modified")
+            with self.assertRaises(ValueError):
+                pages.render(local_version="1.2.3")
+
     def test_project_links_are_independent_of_the_distribution_repo(self):
         for text in (pages.render(), self.load()):
             nav = text.split("<nav ", 1)[1].split("</nav>", 1)[0]
