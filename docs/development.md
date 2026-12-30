@@ -1,0 +1,144 @@
+# 开发指南
+
+[回到首页](../README.md) · [构建](#从源码运行) · [代码结构](#代码结构) · [测试](#测试) · [本地打包](#本地打包) · [签名与发版](releasing.md)
+
+## 从源码运行
+
+0.1.0 将桌面端、命令行和 MCP 放在同一个可执行文件中。开发接口时可以先运行 `ribotran --json lookup --service ecdict --local-only apple` 验证内置词典。调试 HTTP、划词或截图时请启动桌面端。
+
+使用 Git、Rust 1.94 或以上版本和 Cargo。建议使用当前稳定版工具链。下面的命令均从仓库根目录执行。
+
+```sh
+git clone https://github.com/codephage2020/RiboTran.git
+cd RiboTran
+```
+
+### macOS
+
+应用包面向 macOS 15 及以上版本。安装 Xcode 命令行工具，确认 `xcrun swiftc`、对应的 macOS SDK 和 Python 3 可用。在 Apple 芯片 Mac 上运行下面两条命令，即可启动包含原生辅助程序的应用包。
+
+```sh
+scripts/build-app.sh
+open build/RiboTran.app
+```
+
+开发时，`cargo run --locked -p ribotran` 可直接运行主程序。要调试完整应用包，用 `scripts/build-app.sh debug`。打包脚本编译截图辅助程序 RiboCapture 和朗读辅助程序 RiboSpeech。SDK 含有 Foundation Models 时也会编译 RiboReading。本机 AI 还需要 macOS 26 或以上版本和可用的系统模型。
+
+- **着色器** GPUI 启用了 `runtime_shaders`，构建时可省去单独的 Metal Toolchain。
+- **OCR** 使用系统 OCR 时，应用会在后台用内置中英样图预热 Vision。要在签名后立即验证本机识别，运行 `RIBOTRAN_PREPARE_OCR=1 scripts/build-app.sh`。首次准备最多等待四分钟。
+- **开发签名** 在本机保留原有的 `RiboTran Development` 签名身份。首次创建可参考 [Apple 钥匙串证书助理](https://support.apple.com/zh-cn/guide/keychain-access/kyca8916/mac)。构建脚本优先使用这份身份。替换使用证书签名的应用前，脚本会用旧版的[指定要求](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)校验新包。签名或校验失败时保留旧包。macOS 对自签开发包还可能按可执行文件的代码目录哈希（CDHash）检查钥匙串访问权限。即使证书相同，重编译后也可能需要用户再次在系统窗口授权。请保留原有钥匙串条目。
+- **隔离测试** `RIBOTRAN_CODESIGN_IDENTITY` 优先于自动选择。临时签名随二进制变化，可能触发钥匙串、辅助功能和屏幕录制的重新授权。CI 预览、正式发布和日常开发各用独立目录。首次构建缺少开发证书时，脚本会提示临时签名的影响。公开分发需要 [Developer ID 签名及公证](releasing.md#一次性签名准备)。
+- **升级兼容性** 保持包标识、钥匙串服务名和账户名稳定。读取旧版服务凭据时，仅在分类型的账户缺失时查询旧名称。读取被拒绝时保留原条目和配置。模型密钥、服务字段、开放服务访问令牌分别记录读取结果。
+
+在子 Shell 中执行以下命令，可单独验证临时签名包和桌面接口。
+
+```sh
+(
+  set -e
+  export RIBOTRAN_BUILD_DIR="$PWD/build/ci-local"
+  RIBOTRAN_CODESIGN_IDENTITY=- scripts/build-app.sh
+  python3 scripts/test-desktop.py
+)
+```
+
+### Windows
+
+使用 Windows 10/11 x64、Visual Studio C++ 构建工具、Windows SDK 和 Rust 的 x64 MSVC 工具链。在 PowerShell 运行以下命令，启动后从系统托盘进入应用。
+
+```powershell
+cargo build --locked -p ribotran
+.\target\debug\ribotran.exe
+```
+
+上面的路径使用 Cargo 默认输出目录。下载便携包后，在解压目录中运行 `.\ribotran.exe`。测试系统 OCR 时，请安装相应语言的 OCR 组件。
+
+## 代码结构
+
+| 目录 | 主要职责 |
+| --- | --- |
+| [crates/app](../crates/app) | GPUI 浮窗、设置、文档、菜单与快捷键，开放服务和命令行 |
+| [crates/core](../crates/core) | 配置与密钥、翻译服务、模型协议、流式响应、文件格式、离线词典和 Rapid OCR |
+| [crates/macos](../crates/macos) | 辅助功能、剪贴板、按键、窗口、区域截图、Vision OCR 和朗读 |
+| [crates/windows](../crates/windows) | UI Automation、剪贴板、SendInput、GDI 截图、Windows OCR、分享卡和朗读 |
+| [crates/grid-compat](../crates/grid-compat) | 临时适配 Taffy 的 grid 0.18 接口，转发到上游 grid 1.0.1 或更高的 1.x 版本 |
+| [packaging](../packaging) | 应用资源、Swift 辅助程序、图标、Windows 使用说明和浏览器扩展 |
+| [skills/ribotran](../skills/ribotran) | 可随桌面端安装的个人技能，由 [agent.rs](../crates/app/src/agent.rs) 填入本机路径 |
+| [pages](../pages) | GitHub Pages 模板、脚本、样式、实机截图，以及与内置试用台共用的请求代码 |
+| [scripts](../scripts) · [工作流](../.github/workflows) | 测试、打包、运行器维护、发版与网站部署 |
+
+macOS 优先通过辅助功能直接回填选区。Windows 通过剪贴板和模拟粘贴写回，剪贴板内容仍符合预期时再恢复。Windows 面板需要前台焦点才能输入。材质、动效和平台适配见[设计规范](design.md)。
+
+GPUI 当前依赖的 Taffy 固定使用旧版 grid 接口。[兼容包](../crates/grid-compat/src/lib.rs)只重新导出上游的 `Grid` 类型。[托管检查](../.github/workflows/verify.yml)会检查锁文件中来自注册表的实现版本。升级 GPUI 或 Taffy 时，复核 [grid 安全公告](https://github.com/advisories/GHSA-38c5-483c-4qqp)，在上游依赖支持修复版后移除适配和对应补丁。
+
+### 开放服务的调用路径
+
+[我的服务](../crates/app/src/settings/service_center.rs)展示用户按用途保存的默认值。[工具定义](../crates/app/src/api/tools.rs)集中定义名称、路径、参数和返回类型。[HTTP](../crates/app/src/server.rs)、[命令行](../crates/app/src/cli.rs)和 [MCP](../crates/app/src/mcp.rs) 共用[操作实现](../crates/app/src/api/operations.rs)。新增能力时请同步检查工具发现、OpenAPI、技能指南和文档示例。
+
+[凭据读取](../crates/core/src/keychain.rs)区分条目缺失、系统拒绝与数据异常。[桌面状态](../crates/app/src/state.rs)记录受影响的模型、监听令牌和具体服务。重试时保留健康服务，验证外部示例前单独确认接收方。测试新版本请使用隔离配置和免密的本机模拟服务。`RIBOTRAN_CONFIG_DIR` 仅改变配置目录，系统凭据库仍属于当前系统账户。
+
+## 测试
+
+常规检查需要 rustfmt 和 Clippy。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+[模型服务测试](../crates/core/tests/model_service.rs)使用本机模拟服务覆盖 SSE、普通 JSON、401 错误脱敏和上下文超限后的自动分段。
+
+个人技能模板在 [SKILL.md](../skills/ribotran/SKILL.md)。`ribotran skill` 和桌面端安装功能共用该模板。HTTP 的 `/skill.md` 只使用公开的只读工具定义和监听地址。安装、移动和移除测试使用临时目录。
+
+开放服务的网页客户端由 [内置试用台](../crates/app/src/server/console.js)和官网共用 [open-service.js](../pages/open-service.js)。改动内置页面后请重新编译应用，官网预览需重新运行 `python3 scripts/build-pages.py`。使用 Node.js 的测试会在临时环回端口验证 HTTP 状态、认证、请求正文、媒体文件和复制出的 cURL、Python、Node.js 示例。将 `PWSH` 指向本机 `pwsh` 可执行文件，可同时验证 PowerShell 命令。
+
+```sh
+node --test scripts/test-open-service.cjs
+python3 scripts/test-pages.py
+```
+
+在 Mac 上构建应用包后，运行下面两项检查。扩展测试需要 Chrome，或将 `CHROME_BIN` 指向可用的 Chrome / chrome-headless-shell 可执行文件。桌面测试使用临时配置和模拟服务，检查 Agent 技能输出、本机程序路径、`/skill.md`、开放服务试用台、OpenAPI、16 个只读示例、网页分段、跨域限制、Markdown 代码块与源文件保护。输出的中位耗时和 P95 反映本机链路。
+
+```sh
+scripts/test-extension.sh
+python3 scripts/test-desktop.py
+```
+
+### 命令行诊断
+
+以下命令使用 macOS 应用包中的可执行文件。Windows 将命令开头的路径换成 `.\target\debug\ribotran.exe` 或解压后的 `.\ribotran.exe`。
+
+```sh
+./build/RiboTran.app/Contents/MacOS/ribotran --version
+./build/RiboTran.app/Contents/MacOS/ribotran card --source "Hello" --result "你好" --out card.png
+./build/RiboTran.app/Contents/MacOS/ribotran ocr card.png --service system --local-only
+```
+
+`ax` 查看前台应用、窗口和可读取的文本块，`ax --selection` 检查当前选区的读取路径。`check` 会向配置的模型发起一次真实请求并保存检查记录。`check --verbose` 可包含请求与响应细节。分享诊断结果前请移除私密正文、地址和凭据。
+
+## 本地打包
+
+输出目录为 `build/dist/`，每份包都带有独立的 `.sha256` 文件。
+
+| 平台 | 命令 | 产物 |
+| --- | --- | --- |
+| macOS | `RIBOTRAN_BUILD_DIR="$PWD/build/review-macos" scripts/package-macos.sh local` | 当前架构的 `-local.dmg` 和 `RiboTran-<版本>-browser.zip` |
+| Windows PowerShell | `.\scripts\package-windows.ps1 local` | `RiboTran-<版本>-Windows-x64-local.zip` |
+
+macOS 打包还会运行格式检查和浏览器扩展测试，需要 Node.js 和 Chrome。上面的命令把测试程序放入单独的目录。可用 `RIBOTRAN_BUILD_DIR="$PWD/build/review-macos" python3 scripts/test-desktop.py` 检查打包所用的应用。Windows 打包会解压 ZIP，核对可执行文件的内容及路径脱敏结果。默认本地构建的更新入口指向 GitHub Releases。实机 `preview` 和正式构建使用 [Pages 下载区](https://codephage2020.github.io/RiboTran/#download)。
+
+## 预览网站
+
+在 macOS 终端运行以下命令。Windows PowerShell 可将 `python3` 换为已安装的 Python 3 命令，用 `Start-Process .\build\pages\index.html` 打开页面。
+
+```sh
+python3 -B scripts/test-pages.py
+python3 -B scripts/test-release.py
+node --test scripts/test-*.cjs
+node --check pages/main.js
+node --check pages/open-service.js
+python3 scripts/build-pages.py --source-zip
+open build/pages/index.html
+```
+
+默认生成带有当前应用版本号的准备页面，主按钮打开网页体验。用 `--source-zip` 同时归档重建网站所需的脚本、图标、版本信息、示例图片和素材。`python3 scripts/build-pages.py --repository codephage2020/RiboTran` 会查询线上稳定版。已有稳定版时，构建器匿名下载三份分发包并验证 SHA-256。网站目录只收录 HTML、样式、脚本、图标、截图和许可声明。部署和签名步骤见[实机测试与发版](releasing.md)。

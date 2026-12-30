@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>开放服务 · RiboTran</title>
+  <link href="/console/brand.svg" rel="icon" type="image/svg+xml">
+  <link href="/console/style.css" rel="stylesheet">
+  <script defer src="/console/client.js"></script>
+  <script defer src="/console/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#request">跳到请求参数</a>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="4"/><path d="M14.5 5A4 4 0 0 0 11 3H7a4 4 0 0 0-4 4v4a4 4 0 0 0 2 3.5"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v2q0 3 3 3h10q3 0 3-3v-2"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M6 5a1 1 0 0 1 1.6-.9l12 7a1 1 0 0 1 0 1.8l-12 7A1 1 0 0 1 6 19Z"/></symbol>
+  </svg>
+  <header>
+    <div class="brand"><img src="/console/brand.svg" height="36" width="36" alt="">RiboTran<span>开放服务</span></div>
+    <div class="actions">
+      <button id="address" title="复制本机地址"><i></i><span></span><svg><use href="#copy"/></svg></button>
+      <button id="refresh-tools" title="重新连接并刷新已配置的服务" aria-label="刷新服务"><svg><use href="#refresh"/></svg></button>
+      <button id="handoff" class="primary" hidden><svg><use href="#copy"/></svg>复制给 Agent</button>
+      <button id="spec" hidden><svg><use href="#download"/></svg>下载 OpenAPI</button>
+      <button id="lock" hidden>清除令牌</button>
+    </div>
+  </header>
+  <section id="gate" class="glass" aria-live="polite">
+    <h1 id="connection">正在连接本机服务…</h1>
+    <p id="reason"></p>
+    <form id="auth" hidden>
+      <input id="token" type="password" aria-label="访问令牌" placeholder="粘贴访问令牌" autocomplete="off" required>
+      <button class="primary">连接</button>
+    </form>
+    <button id="retry" hidden>重新连接</button>
+    <noscript>请启用 JavaScript 后重新打开试用台。</noscript>
+  </section>
+  <main id="workspace" class="glass" hidden>
+    <aside>
+      <label id="filter"><svg><use href="#search"/></svg><input type="search" id="query" aria-label="搜索工具" placeholder="搜索工具或路径"><kbd>/</kbd></label>
+      <nav id="tools" aria-label="选择工具"></nav>
+      <select id="tool-choice" aria-label="选择工具"></select>
+    </aside>
+    <section class="detail">
+      <div class="title">
+        <h1 id="title"></h1>
+        <button id="endpoint" title="复制接口地址"><strong>POST</strong><code></code><svg><use href="#copy"/></svg></button>
+      </div>
+      <p id="summary"></p>
+      <div class="panes">
+        <section id="request" tabindex="-1">
+          <div class="toolbar">
+            <div class="segments" role="group" aria-label="编辑请求">
+              <button id="form-tab" aria-pressed="true">参数</button>
+              <button id="json-tab" aria-pressed="false">JSON</button>
+            </div>
+            <button id="reset"><svg><use href="#refresh"/></svg>恢复示例</button>
+          </div>
+          <datalist id="languages">
+            <option value="zh">简体中文</option><option value="zh_tw">繁體中文</option>
+            <option value="en">English</option><option value="ja">日本語</option>
+            <option value="ko">한국어</option><option value="fr">Français</option>
+            <option value="de">Deutsch</option><option value="es">Español</option>
+            <option value="pt">Português</option><option value="it">Italiano</option>
+            <option value="ru">Русский</option>
+          </datalist>
+          <div id="fields"></div>
+          <textarea id="json" aria-label="请求 JSON" spellcheck="false" rows="12" hidden></textarea>
+          <div class="privacy">
+            <label><input id="local" type="checkbox" checked>仅本机处理</label>
+            <span id="notice"></span>
+          </div>
+          <p id="problem" role="alert" hidden></p>
+          <button class="primary" id="run"><svg><use href="#play"/></svg>试运行<kbd></kbd></button>
+          <button id="stop" hidden>停止等待</button>
+        </section>
+        <section class="output">
+          <div class="toolbar">
+            <div class="segments" role="group" aria-label="查看代码或结果">
+              <button id="code-tab" aria-pressed="true">调用代码</button>
+              <button id="result-tab" aria-pressed="false" disabled>运行结果</button>
+            </div>
+            <button id="copy-output"><svg><use href="#copy"/></svg><span>复制代码</span></button>
+          </div>
+          <div id="code-view">
+            <div class="line">
+              <select id="language" aria-label="示例格式">
+                <option value="curl">cURL</option>
+                <option value="python">Python 3</option>
+                <option value="node">Node.js</option>
+                <option value="powershell">PowerShell</option>
+                <option value="mcp">MCP</option>
+                <option value="json">JSON</option>
+              </select>
+              <code id="tool-name"></code>
+            </div>
+            <pre id="code" tabindex="0"></pre>
+            <p id="help"></p>
+          </div>
+          <div id="result-view" hidden>
+            <div class="line">
+              <span id="status" role="status"></span>
+              <button id="raw" hidden>查看 JSON</button>
+              <a id="save" hidden><svg><use href="#download"/></svg>下载文件</a>
+            </div>
+            <div id="preview"></div>
+            <div id="recovery"></div>
+            <pre id="response" tabindex="0" hidden></pre>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+  <div id="feedback" role="status"></div>
+</body>
+</html>

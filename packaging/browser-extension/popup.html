@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>RiboTran · 网页翻译</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --text: #181c2b;
+        --muted: #393e50;
+        --accent: #33489c;
+        --on-accent: #fcfbff;
+        --primary: linear-gradient(158deg, #465cc0, #253473);
+        --zenith: #fffefb;
+        --base: #f5f0e9;
+        --intensity: .33;
+        --pane: linear-gradient(158deg, #fffefa70, #fffcfa8f);
+        --solid: #fefcfa;
+        --lens: linear-gradient(166deg, #ffffffd9, #fafcff83);
+        --track: #e6e9f36b;
+        --rim: #fffffcd6;
+        --edge: #313d6029;
+        --shadow: #4036541d;
+        --glow: #ffffff91;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --text: #fcfbff;
+          --muted: #e7e7f5;
+          --accent: #d7dfff;
+          --on-accent: #253473;
+          --primary: linear-gradient(158deg, #fcfbff, #afbcff);
+          --zenith: #111320;
+          --base: #0b0d16;
+          --intensity: .27;
+          --pane: linear-gradient(158deg, #23253378, #1d202d9c);
+          --solid: #1d202d;
+          --lens: linear-gradient(166deg, #4d5364d9, #2c3043bc);
+          --track: #10142576;
+          --rim: #e3eaff40;
+          --edge: #e1e7ff26;
+          --shadow: #05071655;
+          --glow: #fffffc16;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 326px;
+        margin: 0;
+        padding: 16px;
+        color: var(--text);
+        position: relative;
+        isolation: isolate;
+        background: linear-gradient(var(--zenith), var(--base));
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      body::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        pointer-events: none;
+        background: linear-gradient(94deg, #4d6bfe 23%, #f6a554 85%);
+        mask-image: radial-gradient(ellipse 70% 100% at 55% 124%,
+          transparent 79%, #000 100%, #0007 116%, transparent 163%);
+        opacity: var(--intensity);
+      }
+      svg {
+        flex-shrink: 0;
+        width: 17px;
+        height: 17px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.9;
+        stroke-linejoin: round;
+        stroke-linecap: round;
+      }
+      header, .state, .modes, .actions, button, .hint { display: flex; align-items: center; }
+      header { gap: 9px; margin: 0 4px 14px; }
+      header img { filter: drop-shadow(0 2px 3px var(--shadow)); }
+      .name { font-size: 17px; font-weight: 600; letter-spacing: -0.3px; }
+      .state {
+        margin-left: auto;
+        gap: 5px;
+        padding: 4px 9px;
+        font-size: 11.5px;
+        font-weight: 500;
+        border-radius: 20px;
+        border: 1px solid var(--rim);
+        color: var(--muted);
+        background: var(--glow);
+      }
+      .state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+      .state.on { color: var(--accent); }
+      .state.on::before { box-shadow: 0 0 0 2px var(--edge); }
+      main {
+        border: 1px solid var(--rim);
+        border-radius: 21px;
+        background: var(--pane);
+        backdrop-filter: blur(18px) saturate(135%);
+        box-shadow: inset 1px 1px var(--glow), 1px 6px 19px var(--shadow), 0 1px 3px var(--shadow);
+        padding: 16px;
+      }
+      button {
+        position: relative;
+        justify-content: center;
+        gap: 6px;
+        border: 1px solid transparent;
+        border-radius: 20px;
+        color: var(--muted);
+        background: transparent;
+        cursor: pointer;
+        height: 36px;
+        font: inherit;
+        font-weight: 500;
+        white-space: nowrap;
+        transition: color 140ms ease-out, opacity 130ms ease-out, transform 140ms ease-out;
+      }
+      button:disabled { cursor: default; }
+      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      button:enabled:hover { color: var(--accent); transform: translateY(-1px); }
+      button:enabled:active { opacity: 0.78; transform: translateY(1px); }
+      .modes {
+        isolation: isolate;
+        position: relative;
+        border: 1px solid var(--edge);
+        border-radius: 22px;
+        background: var(--track);
+        padding: 4px;
+        box-shadow: inset 0 2px 4px var(--shadow), 0 1px var(--rim);
+      }
+      .modes::before {
+        content: "";
+        position: absolute;
+        inset: 4px auto 4px 4px;
+        width: calc(50% - 4px);
+        border-radius: 18px;
+        background: var(--lens);
+        box-shadow: inset 0 0 0 1px var(--rim), -1px -1px 3px var(--glow), 1px 3px 7px var(--shadow);
+        transition: transform 220ms cubic-bezier(.22,.82,.32,1);
+      }
+      .modes:has([data-mode="bilingual"][aria-pressed="true"])::before { transform: translateX(100%); }
+      .mode { flex: 1; height: 32px; }
+      .mode[aria-pressed="true"] { color: var(--accent); font-weight: 600; }
+      .actions { gap: 8px; margin-top: 14px; }
+      .primary, .restore {
+        border-color: var(--rim);
+        background: var(--lens);
+        box-shadow: inset 0 1px var(--glow), 0 2px 6px var(--shadow);
+        flex: 1;
+      }
+      .primary, .primary:enabled:hover {
+        color: var(--on-accent);
+        font-weight: 600;
+        border-color: #ffffff36;
+        background: var(--primary);
+        flex-grow: 1.16;
+      }
+      .primary:disabled { color: var(--accent); background: var(--track); }
+      .restore:disabled, .mode:disabled { opacity: 0.6; }
+      .primary:has(.ribotran-dots) svg { display: none; }
+      .primary[aria-busy="true"] svg { width: 26px; }
+      .hint {
+        align-items: flex-start;
+        gap: 7px;
+        min-height: 36px;
+        margin: 15px 2px 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 18px;
+        overflow-wrap: anywhere;
+      }
+      .hint svg { width: 14px; height: 14px; margin-top: 2px; }
+      @media (prefers-reduced-motion: reduce) {
+        button, .modes::before { transition: none; }
+        button:enabled:hover, button:enabled:active { transform: none; }
+      }
+      @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+        body::before { display: none; }
+        body, main, .state { background: var(--solid); backdrop-filter: none; }
+        .mode[aria-pressed="true"] { border-color: currentColor; }
+      }
+      @media (forced-colors: active) {
+        body::before { display: none; }
+        .mode[aria-pressed="true"], .primary { border: 2px solid ButtonText; }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="icon-128.png" width="36" height="36" alt="" />
+      <span class="name">RiboTran</span>
+      <span class="state" id="state" role="status" aria-live="polite">检查中…</span>
+    </header>
+    <main>
+      <div class="modes" role="group" aria-label="显示方式">
+        <button class="mode" data-mode="translation" aria-pressed="true" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.85C4 5.435 4 3.904 4.952 2.952C5.904 2 7.435 2 9.85 2L14.15 2C16.565 2 18.096 2 19.048 2.952C20 3.904 20 5.435 20 7.85L20 16.15C20 18.565 20 20.096 19.048 21.048C18.096 22 16.565 22 14.15 22L9.85 22C7.435 22 5.904 22 4.952 21.048C4 20.096 4 18.565 4 16.15Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 8L16 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 12L16 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 16L12.4 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          译文
+        </button>
+        <button class="mode" data-mode="bilingual" aria-pressed="false" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9.85C2 7.435 2 5.904 2.952 4.952C3.904 4 5.435 4 7.85 4L16.15 4C18.565 4 20.096 4 21.048 4.952C22 5.904 22 7.435 22 9.85L22 14.15C22 16.565 22 18.096 21.048 19.048C20.096 20 18.565 20 16.15 20L7.85 20C5.435 20 3.904 20 2.952 19.048C2 18.096 2 16.565 2 14.15Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 12L21 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          双语
+        </button>
+      </div>
+      <div class="actions">
+        <button class="primary" id="go" type="button" aria-busy="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2L9 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 5L15.5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 5C11 9.25 7.6 13.75 2.4 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.1 8.5L11 15.25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 22L17.25 10.5L22 22M14.152 18L20.348 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>翻译此页</span></button>
+        <button class="restore" id="restore" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.484 9.966A8.25 8.25 0 1 0 7.518 5.992" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M11.148 7.274L7.518 5.992L8.8 2.362" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>还原原文</span></button>
+      </div>
+      <p class="hint">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12A10 10 0 1 1 22 12A10 10 0 1 1 2 12Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.4 7A1.6 1.6 0 1 1 13.6 7A1.6 1.6 0 1 1 10.4 7Z" fill="currentColor"/><path d="M12 11.25L12 17.75" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span id="hint" role="status" aria-live="polite">网页文字将发送给 RiboTran 中选用的翻译服务。</span>
+      </p>
+    </main>
+    <script src="waiting.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

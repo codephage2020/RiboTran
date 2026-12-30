@@ -1,0 +1,101 @@
+[package]
+name = "ribotran-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+thiserror.workspace = true
+image.workspace = true
+arboard = "3.7"
+libc = "0.2"
+raw-window-handle = "0.6"
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSValue",
+    "NSGeometry",
+    "NSRange",
+    "NSURL",
+    "NSEnumerator",
+    "NSAttributedString",
+    "NSBundle",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSWorkspace",
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityElement",
+    "NSAccessibilityProtocols",
+    "NSScreen",
+    "NSEvent",
+    "block2",
+    "NSWindow",
+    "NSView",
+    "NSColor",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSGraphics",
+    "NSGlassEffectView",
+    "NSAttributedString",
+    "NSFont",
+    "NSBitmapImageRep",
+    "NSImageRep",
+    "NSBezierPath",
+    "NSStringDrawing",
+    "NSParagraphStyle",
+    "NSGraphicsContext",
+    "NSShadow",
+    "NSSpeechSynthesizer",
+    "libc",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFString",
+    "CFArray",
+    "CFDictionary",
+    "CFNumber",
+    "CFData",
+    "CFCGTypes",
+] }
+objc2-application-services = { version = "0.3", default-features = false, features = [
+    "std",
+    "AXUIElement",
+    "AXError",
+    "AXValue",
+    "AXValueConstants",
+    "HIServices",
+    "libc",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "VNTypes",
+    "std",
+    "VNRecognizeTextRequest",
+    "VNObservation",
+    "VNRequest",
+    "VNRequestHandler",
+    "objc2-core-foundation",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGDirectDisplay",
+    "CGWindow",
+    "CGImage",
+    "CGRemoteOperation",
+] }

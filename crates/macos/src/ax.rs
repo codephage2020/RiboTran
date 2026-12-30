@@ -1,0 +1,785 @@
+//! Reading another application's selection through Accessibility.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+use objc2_application_services::{AXError, AXTextMarker, AXTextMarkerRange, AXUIElement};
+use objc2_application_services::{AXValue, AXValueType};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
+
+pub const AX_FOCUSED_UI_ELEMENT: &str = "AXFocusedUIElement";
+pub const AX_SELECTED_TEXT: &str = "AXSelectedText";
+pub const AX_SELECTED_TEXT_RANGE: &str = "AXSelectedTextRange";
+pub const AX_BOUNDS_FOR_RANGE: &str = "AXBoundsForRange";
+pub const AX_VALUE: &str = "AXValue";
+pub const AX_SUBROLE: &str = "AXSubrole";
+pub const AX_SECURE_TEXT_FIELD: &str = "AXSecureTextField";
+pub const AX_MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
+pub const AX_ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
+pub const AX_POSITION: &str = "AXPosition";
+pub const AX_SIZE: &str = "AXSize";
+pub const AX_FRAME: &str = "AXFrame";
+pub const AX_ROLE: &str = "AXRole";
+pub const AX_PARENT: &str = "AXParent";
+pub const AX_CHILDREN: &str = "AXChildren";
+pub const AX_FOCUSED_WINDOW: &str = "AXFocusedWindow";
+pub const AX_STATIC_TEXT: &str = "AXStaticText";
+pub const AX_HEADING: &str = "AXHeading";
+pub const AX_LINK: &str = "AXLink";
+pub const AX_TEXT_AREA: &str = "AXTextArea";
+pub const AX_TEXT_FIELD: &str = "AXTextField";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxTextBlock {
+    pub text: String,
+    pub rect: AxRect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectionAnswer {
+    /// The focused element's selection, trimmed.
+    Selection(String),
+    /// The focused element has nothing selected. The selection can still be somewhere
+    /// else, so the caller may copy; `element_text` is what the element itself holds.
+    NothingSelected(Option<String>),
+    /// The focused element does not offer the attribute.
+    Unreadable(i32),
+    /// A password field, this application, no permission or no answer in time.
+    Withheld,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectionSnapshot {
+    /// The selection, trimmed. Never empty.
+    pub text: String,
+    /// Plain text for the inexpensive selection liveness check.
+    pub flat_text: Option<String>,
+    /// Where the selection sits on screen, in Accessibility coordinates. Applications
+    /// are free to refuse this, so the bar falls back to the pointer.
+    pub rect: Option<AxRect>,
+}
+
+/// Ask an application to expose its accessibility tree, so a read that follows is
+/// answered. Electron and WebKit applications honor `AXManualAccessibility`; Chromium
+/// browsers only build their web tree after `AXEnhancedUserInterface` is set, about
+/// two seconds later. Both are cheap and idempotent, so ask for both and let each
+/// application take what it supports.
+pub fn prepare_accessibility(pid: i32) {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.15) };
+    enable_accessibility(&application);
+}
+
+/// Returns whether the application has one of the accessibility attributes on.
+fn enable_accessibility(application: &AXUIElement) -> bool {
+    let mut active = false;
+    for name in [AX_MANUAL_ACCESSIBILITY, AX_ENHANCED_USER_INTERFACE] {
+        // Setting AXEnhancedUserInterface again while Chromium is building its web
+        // tree restarts that wait, so leave an attribute that is already true alone.
+        if attribute_is_true(application, name) {
+            active = true;
+            continue;
+        }
+        let _ = unsafe {
+            application.set_attribute_value(&CFString::from_static_str(name), CFBoolean::new(true))
+        };
+        if attribute_is_true(application, name) {
+            active = true;
+        }
+    }
+    active
+}
+
+fn attribute_is_true(application: &AXUIElement, name: &'static str) -> bool {
+    copy_attribute(application, name).ok().and_then(|value| {
+        value
+            .downcast_ref::<CFBoolean>()
+            .map(|value| value.as_bool())
+    }) == Some(true)
+}
+
+/// The outcome of one read for the action bar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelectionProbe {
+    Selected(SelectionSnapshot),
+    /// The application answered, but has no selection to show.
+    Empty,
+    /// The application is still turning its accessibility tree on. Chromium browsers
+    /// answer `AXFocusedUIElement` with `NoValue` while the web tree is being built,
+    /// so the action bar waits and asks again instead of giving up.
+    Pending,
+}
+
+/// The focused element's selection and its on-screen rectangle, read in one pass.
+///
+/// This is the read-only probe the selection bar polls: unlike `read_selection` it never
+/// copies through the pasteboard, and it never falls back to a keystroke.
+pub fn selection_snapshot(pid: i32) -> Option<SelectionSnapshot> {
+    selection_bar_snapshot(pid, false)
+}
+
+pub fn selection_bar_snapshot(pid: i32, restore_paragraphs: bool) -> Option<SelectionSnapshot> {
+    match selection_bar_probe(pid, restore_paragraphs) {
+        SelectionProbe::Selected(snapshot) => Some(snapshot),
+        SelectionProbe::Empty | SelectionProbe::Pending => None,
+    }
+}
+
+/// Like `selection_bar_snapshot`, but tells a browser that is still enabling its
+/// accessibility tree apart from one that simply has nothing selected.
+pub fn selection_bar_probe(pid: i32, restore_paragraphs: bool) -> SelectionProbe {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.15) };
+    let accessibility = enable_accessibility(&application);
+    let focused_value = match copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) {
+        Ok(value) => value,
+        Err(error)
+            if accessibility && matches!(error, AXError::NoValue | AXError::CannotComplete) =>
+        {
+            return SelectionProbe::Pending;
+        }
+        Err(_) => return SelectionProbe::Empty,
+    };
+    let Some(focused) = focused_value.downcast_ref::<AXUIElement>() else {
+        return SelectionProbe::Empty;
+    };
+    unsafe { focused.set_messaging_timeout(0.15) };
+    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        return SelectionProbe::Empty;
+    }
+    // WebKit can expose the selection only via text markers. Chromium may
+    // supply the string but give a zero-area CGRect for the ordinary range.
+    let text = string_attribute(focused, AX_SELECTED_TEXT).and_then(|s| normalize(&s));
+    let rect = text.as_ref().and_then(|_| selection_bounds(focused));
+    if let Some(rect) = rect {
+        let Some(text) = text.as_ref().and_then(|text| selection_bar_text(text)) else {
+            return SelectionProbe::Empty;
+        };
+        return SelectionProbe::Selected(SelectionSnapshot {
+            text,
+            flat_text: None,
+            rect: Some(rect),
+        });
+    }
+    let markers = copy_attribute(focused, "AXSelectedTextMarkerRange").ok();
+    let Some(text) = text.or_else(|| {
+        let value = parameterized(focused, "AXStringForTextMarkerRange", markers.as_ref()?)?;
+        normalize(&value.downcast_ref::<CFString>()?.to_string())
+    }) else {
+        return SelectionProbe::Empty;
+    };
+    let Some(plain) = selection_bar_text(&text) else {
+        return SelectionProbe::Empty;
+    };
+    let paragraphs = if restore_paragraphs && text.contains('\u{fffc}') && !text.contains('\n') {
+        markers
+            .as_ref()
+            .and_then(|m| m.downcast_ref::<AXTextMarkerRange>())
+            .and_then(|range| selected_paragraphs(focused, range, &text))
+    } else {
+        None
+    };
+    let (text, flat_text) = match paragraphs {
+        Some(rich) => (rich, Some(plain)),
+        None => (plain, None),
+    };
+    let rect = markers.and_then(|range| {
+        let bounds = |range: &CFType| {
+            let value = parameterized(focused, "AXBoundsForTextMarkerRange", range)?;
+            rect_from_value(value.downcast_ref::<AXValue>()?).filter(valid_selection)
+        };
+        bounds(&range).or_else(|| {
+            // Chromium can return an empty rectangle for a backwards selection.
+            // Query the same two markers in document order without moving the caret.
+            let range = range.downcast_ref::<AXTextMarkerRange>()?;
+            // SAFETY: these retained endpoints come from this exact AX range.
+            let reversed =
+                unsafe { AXTextMarkerRange::new(None, &range.end_marker(), &range.start_marker()) };
+            bounds(&reversed)
+        })
+    });
+    SelectionProbe::Selected(SelectionSnapshot {
+        text,
+        rect,
+        flat_text,
+    })
+}
+
+// Chromium can concatenate table cells and paragraphs without separators.
+// Only accept a complete, exact partition of the selected text. Bound the
+// number and duration of AX queries on the mouse-release worker.
+fn selected_paragraphs(
+    focused: &AXUIElement,
+    range: &AXTextMarkerRange,
+    raw: &str,
+) -> Option<String> {
+    let started = std::time::Instant::now();
+    // SAFETY: both retained markers belong to this selection. A reverse
+    // drag can put the document start at either endpoint.
+    let ends = unsafe { [range.start_marker(), range.end_marker()] };
+    for mut marker in ends {
+        let result = reflow_selection(raw, || {
+            if started.elapsed() > std::time::Duration::from_millis(180) {
+                return None;
+            }
+            let next = parameterized(
+                focused,
+                "AXNextParagraphEndTextMarkerForTextMarker",
+                &marker,
+            )?
+            .downcast::<AXTextMarker>()
+            .ok()?;
+            // SAFETY: AX returned the next endpoint for this exact marker.
+            let part = unsafe { AXTextMarkerRange::new(None, &marker, &next) };
+            let value = parameterized(focused, "AXStringForTextMarkerRange", &part)?;
+            marker = next;
+            Some(value.downcast_ref::<CFString>()?.to_string())
+        });
+        if result.is_some() {
+            return result;
+        }
+    }
+    None
+}
+
+fn reflow_selection(
+    mut remaining: &str,
+    mut next: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for _ in 0..48 {
+        let chunk = next()?;
+        if chunk.is_empty() {
+            return None;
+        }
+        let tail = remaining.strip_prefix(&chunk)?;
+        parts.push(&remaining[..chunk.len()]);
+        if tail.is_empty() {
+            return selection_bar_text(&parts.join("\n"));
+        }
+        remaining = tail;
+    }
+    None
+}
+
+/// Reserve the source app's selection controls on either side of the text.
+/// Run the two hit tests on the AX worker only for a fresh mouse selection.
+pub fn avoid_selection_controls(pid: i32, mut rect: AxRect) -> AxRect {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.05) };
+    let x = rect.x + rect.width / 2.;
+    let top = rect.y;
+    let bottom = top + rect.height;
+    for y in [top - 18., bottom + 18.] {
+        let Some(hit) = element_at_position(&application, x, y) else {
+            continue;
+        };
+        unsafe { hit.set_messaging_timeout(0.05) };
+        let role = string_attribute(&hit, AX_ROLE);
+        if !matches!(
+            role.as_deref(),
+            Some("AXButton" | "AXMenuItem" | "AXToolbar" | "AXMenu")
+        ) {
+            continue;
+        }
+        let Some(frame) = element_rect(&hit).filter(valid_selection) else {
+            continue;
+        };
+        // Leave room for the padding of a button's surrounding popover.
+        if frame.height <= 80. {
+            let end = (rect.y + rect.height).max(frame.y + frame.height + 6.);
+            rect.y = rect.y.min(frame.y - 6.);
+            rect.height = end - rect.y;
+        }
+    }
+    rect
+}
+
+fn valid_selection(r: &AxRect) -> bool {
+    r.width > 0.
+        && r.height > 0.
+        && r.x.is_finite()
+        && r.y.is_finite()
+        && (r.x + r.width).is_finite()
+        && (r.y + r.height).is_finite()
+}
+
+fn selection_bounds(element: &AXUIElement) -> Option<AxRect> {
+    let range = copy_attribute(element, AX_SELECTED_TEXT_RANGE).ok()?;
+    bounds_for_range(element, range.downcast_ref::<AXValue>()?).filter(valid_selection)
+}
+
+fn bounds_for_range(element: &AXUIElement, range: &AXValue) -> Option<AxRect> {
+    let value = parameterized(element, AX_BOUNDS_FOR_RANGE, range)?;
+    rect_from_value(value.downcast_ref::<AXValue>()?)
+}
+
+fn parameterized(
+    element: &AXUIElement,
+    name: &'static str,
+    parameter: &CFType,
+) -> Option<CFRetained<CFType>> {
+    let attribute = CFString::from_static_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let slot = NonNull::new(&mut value as *mut *const CFType)?;
+    let error = unsafe { element.copy_parameterized_attribute_value(&attribute, parameter, slot) };
+    if error != AXError::Success {
+        return None;
+    }
+    let pointer = NonNull::new(value as *mut CFType)?;
+    Some(unsafe { CFRetained::from_raw(pointer) })
+}
+
+pub fn read_selection(pid: i32) -> SelectionAnswer {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.1) };
+    enable_accessibility(&application);
+
+    let Ok(focused_value) = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) else {
+        return SelectionAnswer::Unreadable(AXError::CannotComplete.0);
+    };
+    let Some(focused) = focused_value.downcast_ref::<AXUIElement>() else {
+        return SelectionAnswer::Unreadable(AXError::IllegalArgument.0);
+    };
+    unsafe { focused.set_messaging_timeout(0.1) };
+
+    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        return SelectionAnswer::Withheld;
+    }
+    match copy_attribute(focused, AX_SELECTED_TEXT) {
+        Ok(value) => match value.downcast_ref::<CFString>() {
+            Some(text) => {
+                let text = text.to_string();
+                match normalize(&text) {
+                    Some(selection) => SelectionAnswer::Selection(selection),
+                    None => SelectionAnswer::NothingSelected(string_attribute(focused, AX_VALUE)),
+                }
+            }
+            None => SelectionAnswer::Unreadable(AXError::IllegalArgument.0),
+        },
+        Err(error) if error == AXError::NoValue => {
+            SelectionAnswer::NothingSelected(string_attribute(focused, AX_VALUE))
+        }
+        Err(error) => SelectionAnswer::Unreadable(error.0),
+    }
+}
+
+/// Replace the selection in the focused element directly, when the application allows it.
+pub fn replace_selected_text(pid: i32, text: &str) -> bool {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.2) };
+    let Ok(focused_value) = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT) else {
+        return false;
+    };
+    let Some(focused) = focused_value.downcast_ref::<AXUIElement>() else {
+        return false;
+    };
+    unsafe { focused.set_messaging_timeout(0.2) };
+    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        return false;
+    }
+    let value = CFString::from_str(text);
+    unsafe {
+        focused.set_attribute_value(&CFString::from_static_str(AX_SELECTED_TEXT), &value)
+            == AXError::Success
+    }
+}
+
+pub fn element_text(pid: i32) -> Option<String> {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.15) };
+    let focused_value = copy_attribute(&application, AX_FOCUSED_UI_ELEMENT).ok()?;
+    let focused = focused_value.downcast_ref::<AXUIElement>()?;
+    unsafe { focused.set_messaging_timeout(0.15) };
+    if string_attribute(focused, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        return None;
+    }
+    string_attribute(focused, AX_VALUE)
+}
+
+fn string_attribute(element: &AXUIElement, name: &'static str) -> Option<String> {
+    let value = copy_attribute(element, name).ok()?;
+    Some(value.downcast_ref::<CFString>()?.to_string())
+}
+
+fn copy_attribute(
+    element: &AXUIElement,
+    name: &'static str,
+) -> Result<CFRetained<CFType>, AXError> {
+    let attribute = CFString::from_static_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    let slot = NonNull::new(&mut value as *mut *const CFType).expect("stack address");
+    let error = unsafe { element.copy_attribute_value(&attribute, slot) };
+    if error != AXError::Success {
+        return Err(error);
+    }
+    let Some(pointer) = NonNull::new(value as *mut CFType) else {
+        return Err(AXError::NoValue);
+    };
+    Ok(unsafe { CFRetained::from_raw(pointer) })
+}
+
+// Accessibility represents inline icons and attachments as U+FFFC. Keep
+// words on either side separate, preserving the host's whitespace. Only
+// clean the read-only bar snapshot: replacement checks need the original.
+fn selection_bar_text(raw: &str) -> Option<String> {
+    const OBJECT: char = '\u{fffc}';
+    let raw = raw.trim_matches(|c: char| c == OBJECT || c.is_whitespace());
+    let Some((first, rest)) = raw.split_once(OBJECT) else {
+        return normalize(raw);
+    };
+    let mut text = String::with_capacity(raw.len());
+    text.push_str(first);
+    for part in rest.split(OBJECT).filter(|s| !s.is_empty()) {
+        if !text.ends_with(char::is_whitespace) && !part.starts_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        text.push_str(part);
+    }
+    Some(text)
+}
+
+fn normalize(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+// AXValue on an editor contains the entire buffer. Use UTF-16 ranges to
+// address individual paragraphs and keep offscreen text out of the layer.
+fn editor_blocks(
+    element: &AXUIElement,
+    text: &str,
+    frame: AxRect,
+    limit: usize,
+) -> Vec<AxTextBlock> {
+    let mut offset = 0;
+    let mut blocks = Vec::new();
+    for line in text.split_inclusive('\n').take(400) {
+        if blocks.len() >= limit {
+            break;
+        }
+        let length = line.trim_end_matches(['\r', '\n']).encode_utf16().count();
+        let mut range = CFRange {
+            location: offset,
+            length: length as isize,
+        };
+        offset += line.encode_utf16().count() as isize;
+        if line.trim().is_empty() {
+            continue;
+        }
+        // AXValueCreate copies the range synchronously.
+        let Some(value) =
+            (unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&mut range).cast()) })
+        else {
+            break;
+        };
+        let Some(rect) = bounds_for_range(element, &value) else {
+            break;
+        };
+        if rect.y >= frame.y + frame.height {
+            break;
+        }
+        if valid_selection(&rect) && rect.y + rect.height > frame.y {
+            blocks.push(AxTextBlock {
+                text: line.trim().to_string(),
+                rect,
+            });
+        }
+    }
+    blocks
+}
+
+/// The paragraph under a point and the window that contains it. The overlay must cover
+/// that window, which is not necessarily the focused one.
+pub fn paragraph_context_at_position(pid: i32, x: f64, y: f64) -> Option<(AxTextBlock, AxRect)> {
+    let application = application_element(pid);
+    let element = element_at_position(&application, x, y)?;
+    let mut current = Some(element);
+    let mut block: Option<AxTextBlock> = None;
+    let mut window_rect: Option<AxRect> = None;
+    for _ in 0..40 {
+        let candidate = current.as_ref()?;
+        unsafe { candidate.set_messaging_timeout(0.2) };
+        let role = string_attribute(candidate, AX_ROLE).unwrap_or_default();
+        if role == "AXWindow" {
+            window_rect = element_rect(candidate).filter(valid_selection);
+        }
+        if string_attribute(candidate, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+            return None;
+        }
+        if block.is_none()
+            && let Some(text) = string_attribute(candidate, AX_VALUE)
+            && !text.trim().is_empty()
+            && let Some(rect) = element_rect(candidate).filter(valid_selection)
+        {
+            if role == AX_TEXT_AREA && text.contains('\n') {
+                block = editor_blocks(candidate, &text, rect, 400)
+                    .into_iter()
+                    .find(|b| y >= b.rect.y && y < b.rect.y + b.rect.height);
+                block.as_ref()?;
+            } else {
+                block = Some(AxTextBlock {
+                    text: text.trim().to_string(),
+                    rect,
+                });
+            }
+        }
+        if let Ok(parent) = copy_attribute(candidate, AX_PARENT) {
+            current = Some(parent.downcast::<AXUIElement>().ok()?);
+        } else {
+            break;
+        }
+    }
+    let block = block?;
+    let block_rect = block.rect;
+    Some((block, window_rect.unwrap_or(block_rect)))
+}
+
+pub fn focused_window_rect(pid: i32) -> Option<AxRect> {
+    let application = application_element(pid);
+    let window = copy_attribute(&application, AX_FOCUSED_WINDOW).ok()?;
+    let window = window.downcast_ref::<AXUIElement>()?;
+    unsafe { window.set_messaging_timeout(0.2) };
+    element_rect(window).filter(valid_selection)
+}
+
+pub fn window_text_blocks(pid: i32, limit: usize) -> Vec<AxTextBlock> {
+    let application = application_element(pid);
+    let Ok(window) = copy_attribute(&application, AX_FOCUSED_WINDOW) else {
+        return Vec::new();
+    };
+    let Some(window) = window.downcast_ref::<AXUIElement>() else {
+        return Vec::new();
+    };
+    let mut blocks = Vec::new();
+    let mut visited = 0usize;
+    collect_blocks(window, 0, &mut visited, 800, limit, &mut blocks);
+    blocks.sort_by(|a, b| {
+        a.rect
+            .y
+            .partial_cmp(&b.rect.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                a.rect
+                    .x
+                    .partial_cmp(&b.rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    blocks
+}
+
+fn collect_blocks(
+    element: &AXUIElement,
+    depth: usize,
+    visited: &mut usize,
+    node_limit: usize,
+    block_limit: usize,
+    blocks: &mut Vec<AxTextBlock>,
+) {
+    if depth > 40 || *visited > node_limit || blocks.len() >= block_limit {
+        return;
+    }
+    *visited += 1;
+    unsafe { element.set_messaging_timeout(0.2) };
+    if string_attribute(element, AX_SUBROLE).as_deref() == Some(AX_SECURE_TEXT_FIELD) {
+        return;
+    }
+    let role = string_attribute(element, AX_ROLE).unwrap_or_default();
+    if matches!(
+        role.as_str(),
+        AX_STATIC_TEXT | AX_HEADING | AX_LINK | AX_TEXT_AREA | AX_TEXT_FIELD
+    ) && let Some(text) = string_attribute(element, AX_VALUE)
+    {
+        if role == AX_TEXT_AREA
+            && text.contains('\n')
+            && let Some(rect) = element_rect(element)
+        {
+            blocks.extend(editor_blocks(
+                element,
+                &text,
+                rect,
+                block_limit.saturating_sub(blocks.len()),
+            ));
+            return;
+        }
+        let text = text.trim().to_string();
+        if !text.is_empty()
+            && let Some(rect) = element_rect(element)
+            && rect.width >= 4.0
+            && rect.height >= 4.0
+        {
+            blocks.push(AxTextBlock { text, rect });
+        }
+    }
+    if let Ok(children) = copy_attribute(element, AX_CHILDREN)
+        && let Some(children) = children.downcast_ref::<CFArray>()
+    {
+        let children: &CFArray<CFType> =
+            unsafe { &*(children as *const CFArray as *const CFArray<CFType>) };
+        for index in 0..children.len() as isize {
+            if blocks.len() >= block_limit || *visited > node_limit {
+                break;
+            }
+            let child = unsafe { children.get_unchecked(index) };
+            if let Some(child) = child.downcast_ref::<AXUIElement>() {
+                collect_blocks(child, depth + 1, visited, node_limit, block_limit, blocks);
+            }
+        }
+    }
+}
+
+fn application_element(pid: i32) -> CFRetained<AXUIElement> {
+    let application = unsafe { AXUIElement::new_application(pid) };
+    unsafe { application.set_messaging_timeout(0.2) };
+    enable_accessibility(&application);
+    application
+}
+
+fn element_at_position(
+    application: &AXUIElement,
+    x: f64,
+    y: f64,
+) -> Option<CFRetained<AXUIElement>> {
+    let mut value: *const AXUIElement = std::ptr::null();
+    let slot = NonNull::new(&mut value as *mut *const AXUIElement)?;
+    let error = unsafe { application.copy_element_at_position(x as f32, y as f32, slot) };
+    if error != AXError::Success {
+        return None;
+    }
+    let pointer = NonNull::new(value as *mut AXUIElement)?;
+    Some(unsafe { CFRetained::from_raw(pointer) })
+}
+
+fn element_rect(element: &AXUIElement) -> Option<AxRect> {
+    if let Ok(value) = copy_attribute(element, AX_FRAME)
+        && let Some(value) = value.downcast_ref::<AXValue>()
+        && let Some(rect) = rect_from_value(value)
+    {
+        return Some(rect);
+    }
+    let position = copy_attribute(element, AX_POSITION).ok()?;
+    let position = position.downcast_ref::<AXValue>()?;
+    let size = copy_attribute(element, AX_SIZE).ok()?;
+    let size = size.downcast_ref::<AXValue>()?;
+    let mut point = CGPoint::default();
+    let mut dimensions = CGSize::default();
+    let point_ok = unsafe {
+        position.value(
+            AXValueType::CGPoint,
+            NonNull::new(&mut point as *mut CGPoint as *mut c_void)?,
+        )
+    };
+    let size_ok = unsafe {
+        size.value(
+            AXValueType::CGSize,
+            NonNull::new(&mut dimensions as *mut CGSize as *mut c_void)?,
+        )
+    };
+    if !point_ok || !size_ok {
+        return None;
+    }
+    Some(AxRect {
+        x: point.x,
+        y: point.y,
+        width: dimensions.width,
+        height: dimensions.height,
+    })
+}
+
+fn rect_from_value(value: &AXValue) -> Option<AxRect> {
+    let mut rect = CGRect::default();
+    let ok = unsafe {
+        value.value(
+            AXValueType::CGRect,
+            NonNull::new(&mut rect as *mut CGRect as *mut c_void)?,
+        )
+    };
+    if !ok {
+        return None;
+    }
+    Some(AxRect {
+        x: rect.origin.x,
+        y: rect.origin.y,
+        width: rect.size.width,
+        height: rect.size.height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconstructs_only_complete_selected_cells_in_document_order() {
+        let raw = "内建屏 2×虚拟扩展屏 1×\u{fffc}预览 PDF";
+        let mut cells = ["内建屏 2×", "虚拟扩展屏 1×", "\u{fffc}预览 PDF"].into_iter();
+        assert_eq!(
+            reflow_selection(raw, || cells.next().map(str::to_owned)).as_deref(),
+            Some("内建屏 2×\n虚拟扩展屏 1×\n预览 PDF")
+        );
+        for invalid in [
+            "",
+            "预览 PDF",
+            "内建屏 2×",
+            "内建屏 2×虚拟扩展屏 1×\u{fffc}预览 PDF后续内容",
+        ] {
+            assert_eq!(reflow_selection(raw, || Some(invalid.into())), None);
+        }
+    }
+
+    #[test]
+    fn selection_bar_omits_inline_objects_in_rich_conversations() {
+        let raw = "✅ 通过\u{fffc}\u{fffc}每个应用\n录像示例　\u{fffc}修复前 · \u{fffc}修复后";
+        assert_eq!(
+            selection_bar_text(raw).as_deref(),
+            Some("✅ 通过 每个应用\n录像示例　修复前 · 修复后")
+        );
+        assert_eq!(normalize(raw).as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn selection_bar_ignores_object_only_ranges_and_preserves_text_layout() {
+        assert_eq!(selection_bar_text(" \u{fffc}\n\u{fffc} "), None);
+        for raw in ["  A\t👩‍💻\nB ", "\u{fffc} A\t👩‍💻\u{fffc}\nB \u{fffc}"] {
+            assert_eq!(selection_bar_text(raw).as_deref(), Some("A\t👩‍💻\nB"));
+        }
+    }
+
+    #[test]
+    fn reject_placeholder_bounds_but_accept_displays_left_of_primary() {
+        let r = AxRect {
+            x: -949.,
+            y: -42.,
+            width: 423.,
+            height: 29.,
+        };
+        assert!(valid_selection(&r));
+        assert!(!valid_selection(&AxRect {
+            x: 0.,
+            y: 820.,
+            width: 0.,
+            height: 0.
+        }));
+        assert!(!valid_selection(&AxRect { height: 0., ..r }));
+        assert!(!valid_selection(&AxRect {
+            width: f64::INFINITY,
+            ..r
+        }));
+        assert!(!valid_selection(&AxRect { x: f64::NAN, ..r }));
+    }
+}

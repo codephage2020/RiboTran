@@ -1,0 +1,24 @@
+/target
+/build
+.DS_Store
+*.swp
+__pycache__/
+
+# Local environment and signing material
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+
+# Local agent workspace and screenshots
+.lody/
+
+# Internal working notes, kept out of the public repository
+WINDOWS.md
+.impeccable.md

@@ -1,0 +1,598 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>RiboTran · 划词翻译、写作与 Agent 开放服务</title>
+  <meta name="description" content="macOS 和 Windows 上的划词翻译与写作助手。在原文旁看译文、解读短语、起草回复。在 RiboTran 配好翻译、查词、OCR 和朗读，Agent 和应用就能通过 MCP、命令行或 HTTP 直接调用。">
+  <link rel="canonical" href="https://codephage2020.github.io/RiboTran/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="RiboTran">
+  <meta property="og:url" content="https://codephage2020.github.io/RiboTran/">
+  <meta property="og:title" content="RiboTran · 划词翻译、写作与 Agent 开放服务">
+  <meta property="og:description" content="在原文旁看译文，写外语回复。服务和密钥由 RiboTran 管理，Agent 和应用沿用你的选择。">
+  <meta property="og:image" content="https://codephage2020.github.io/RiboTran/services.png">
+  <meta property="og:image:alt" content="RiboTran 的开放服务设置">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="./brand.svg" type="image/svg+xml">
+  <link rel="license" href="./NOTICE.txt">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./open-service.js" defer></script>
+  <script src="./main.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">跳到正文</a>
+  <div class="sky" aria-hidden="true"></div>
+  <header class="wrap">
+    <a href="#top" class="wordmark"><img width="40" height="40" src="./brand.svg" alt="">RiboTran</a>
+    <nav aria-label="页面导航">
+      <a href="#open-service">开放服务</a><a href="#playground">在线体验</a><a href="#shortcuts">快捷键</a><a href="#faq">常见问题</a><a href="#download">{{download_nav}}</a>
+      <a href="https://github.com/codephage2020/RiboTran" aria-label="GitHub 上的 RiboTran 项目">GitHub<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 6L8 6C6.674 6 5.402 6.527 4.464 7.464C3.527 8.402 3 9.674 3 11L3 16C3 17.326 3.527 18.598 4.464 19.536C5.402 20.473 6.674 21 8 21L13 21C14.326 21 15.598 20.473 16.536 19.536C17.473 18.598 18 17.326 18 16L18 13M10 14L21 3M14.636 3L21 3L21 9.364" stroke-width="2"/></svg></a>
+      <button id="theme" class="glass" type="button" aria-label="切换明暗外观" hidden>
+        <svg aria-hidden="true" class="moon" viewBox="0 0 24 24"><path d="M11.31 2.018A9.6 9.6 0 1 0 21.982 12.69A8.36 8.36 0 0 1 11.31 2.018Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg aria-hidden="true" class="sun" viewBox="0 0 24 24"><path d="M7.25 12A4.75 4.75 0 1 1 16.75 12A4.75 4.75 0 1 1 7.25 12Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21.3 12L22 12M18.576 18.576L19.071 19.071M12 21.3L12 22M5.424 18.576L4.929 19.071M2.7 12L2 12M5.424 5.424L4.929 4.929M12 2.7L12 2M18.576 5.424L19.071 4.929" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </nav>
+  </header>
+  <main id="main">
+    <div class="hero wrap">
+      <div class="intro">
+        <div class="edition">RiboTran {{version}} <span>macOS · Windows</span></div>
+        <h1>读懂<span>这一句</span>，<br>写好下一句。</h1>
+        <p>划词看译文，用中文起草外语回复。<br>配好翻译、查词和识图，Agent 也能直接用。</p>
+        <div class="intro-actions">
+          <a class="primary" href="{{primary_href}}"><span>{{primary_label}}</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3.3L12 19.3M19.5 11.8L12 19.3L4.5 11.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+          <a class="agent-link" href="#open-service">让 Agent 接入 <span aria-hidden="true">↗</span></a>
+        </div>
+        <small><span>{{platform_hint}}</span><a href="{{secondary_href}}">{{secondary_label}}</a><a href="#download" id="other-platforms" hidden>其他版本</a></small>
+      </div>
+      <div class="gallery">
+        <div class="stage" data-view="translate">
+          <div class="letter" lang="en">
+            <div class="subject">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9.85C2 7.435 2 5.904 2.952 4.952C3.904 4 5.435 4 7.85 4L16.15 4C18.565 4 20.096 4 21.048 4.952C22 5.904 22 7.435 22 9.85L22 14.15C22 16.565 22 18.096 21.048 19.048C20.096 20 18.565 20 16.15 20L7.85 20C5.435 20 3.904 20 2.952 19.048C2 18.096 2 16.565 2 14.15Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21.048 4.952A9.822 9.822 0 0 1 2.952 4.952" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              Friday lunch
+            </div>
+            <p>We’re meeting at noon.<br><mark>Can you join us on Friday?</mark></p>
+          </div>
+          <a id="expand" href="./translate.png" aria-label="放大翻译浮窗截图">
+            <img id="preview" src="./translate.png" width="800" height="224" fetchpriority="high" alt="划词浮窗直接显示中文译文，下方可朗读、改写、起草回复或复制">
+          </a>
+        </div>
+        <div class="switch glass" id="views" role="group" aria-label="实机截图" hidden>
+          <button type="button" aria-pressed="true" data-image="translate" data-alt="划词浮窗直接显示中文译文，下方可朗读、改写、起草回复或复制">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 2L9 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 5L15.5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 5C11 9.25 7.6 13.75 2.4 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.1 8.5L11 15.25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 22L17.25 10.5L22 22M14.152 18L20.348 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>翻译
+          </button>
+          <button type="button" aria-pressed="false" data-image="reply" data-alt="帮我回用英文起草回复，询问对方什么时间方便">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9L15 9C16.591 9 18.117 9.632 19.243 10.757C20.368 11.883 21 13.409 21 15L21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 3L3 9L9 15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>帮我回
+          </button>
+          <button type="button" aria-pressed="false" data-image="settings" data-alt="RiboTran 设置窗口，顶部导航切换页面，下方可对调语言、选择引擎和模型">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9.191 5.218C9.063 5.271 8.933 5.146 8.981 5.016L9.716 3.034C9.819 2.758 9.954 2.394 10.237 2.197C10.52 2 10.909 2 11.203 2L12.797 2C13.091 2 13.48 2 13.763 2.197C14.046 2.394 14.181 2.758 14.284 3.034L15.019 5.016C15.067 5.146 14.937 5.271 14.809 5.218L14.809 5.218C14.681 5.165 14.678 4.985 14.804 4.927L16.725 4.045C16.992 3.923 17.346 3.761 17.685 3.822C18.025 3.883 18.3 4.157 18.507 4.365L19.635 5.493C19.843 5.7 20.117 5.975 20.178 6.315C20.239 6.654 20.077 7.008 19.955 7.275L19.073 9.196C19.015 9.322 18.835 9.319 18.782 9.191L18.782 9.191C18.729 9.063 18.854 8.933 18.984 8.981L20.966 9.716C21.242 9.819 21.606 9.954 21.803 10.237C22 10.52 22 10.909 22 11.203L22 12.797C22 13.091 22 13.48 21.803 13.763C21.606 14.046 21.242 14.181 20.966 14.284L18.984 15.019C18.854 15.067 18.729 14.937 18.782 14.809L18.782 14.809C18.835 14.681 19.015 14.678 19.073 14.804L19.955 16.725C20.077 16.992 20.239 17.346 20.178 17.685C20.117 18.025 19.843 18.3 19.635 18.507L18.507 19.635C18.3 19.843 18.025 20.117 17.685 20.178C17.346 20.239 16.992 20.077 16.725 19.955L14.804 19.073C14.678 19.015 14.681 18.835 14.809 18.782L14.809 18.782C14.937 18.729 15.067 18.854 15.019 18.984L14.284 20.966C14.181 21.242 14.046 21.606 13.763 21.803C13.48 22 13.091 22 12.797 22L11.203 22C10.909 22 10.52 22 10.237 21.803C9.954 21.606 9.819 21.242 9.716 20.966L8.981 18.984C8.933 18.854 9.063 18.729 9.191 18.782L9.191 18.782C9.319 18.835 9.322 19.015 9.196 19.073L7.275 19.955C7.008 20.077 6.654 20.239 6.315 20.178C5.975 20.117 5.7 19.843 5.493 19.635L4.365 18.507C4.157 18.3 3.883 18.025 3.822 17.685C3.761 17.346 3.923 16.992 4.045 16.725L4.927 14.804C4.985 14.678 5.165 14.681 5.218 14.809L5.218 14.809C5.271 14.937 5.146 15.067 5.016 15.019L3.034 14.284C2.758 14.181 2.394 14.046 2.197 13.763C2 13.48 2 13.091 2 12.797L2 11.203C2 10.909 2 10.52 2.197 10.237C2.394 9.954 2.758 9.819 3.034 9.716L5.016 8.981C5.146 8.933 5.271 9.063 5.218 9.191L5.218 9.191C5.165 9.319 4.985 9.322 4.927 9.196L4.045 7.275C3.923 7.008 3.761 6.654 3.822 6.315C3.883 5.975 4.157 5.7 4.365 5.493L5.493 4.365C5.7 4.157 5.975 3.883 6.315 3.822C6.654 3.761 7.008 3.923 7.275 4.045L9.196 4.927C9.322 4.985 9.319 5.165 9.191 5.218Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.125 12A2.875 2.875 0 1 1 14.875 12A2.875 2.875 0 1 1 9.125 12Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>设置
+          </button>
+        </div>
+        <noscript><a href="./reply.png">帮我回</a> · <a href="./settings.png">设置</a></noscript>
+      </div>
+    </div>
+
+    <section class="wrap services" id="open-service" aria-labelledby="services-title">
+      <div>
+        <div class="eyebrow">开放服务</div>
+        <h2 id="services-title">配好一次，<br>让 Agent 接着用。</h2>
+        <p>在「我的服务」选好词典、翻译引擎和写作模型。以后换服务，只需在 RiboTran 里改。使用默认设置的项目会在下次调用时跟着切换。</p>
+        <p>点「复制给 Agent」，把说明和任务一起发给本机 Agent。服务商密钥保存在系统凭据库。</p>
+        <div class="service-links">
+          <a href="#agent-example">试试接入示例 <span aria-hidden="true">↓</span></a>
+          <a href="https://github.com/codephage2020/RiboTran/blob/main/docs/integrations.md">接入指南 <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
+      <a id="service-preview" href="./services.png" aria-label="放大我的服务实机截图">
+        <img src="./services.png" width="1440" height="992" loading="lazy" alt="我的服务按用途列出翻译、查词、写作、图片识别、朗读和生词本，可切换默认服务、验证或管理">
+      </a>
+    </section>
+
+    <section class="wrap lab-section" id="playground" aria-labelledby="lab-title">
+      <div class="lab-head" id="agent-example">
+        <div>
+          <h2 id="lab-title">从一封英文邮件开始</h2>
+          <p>选中邮件里的一句话，试试翻译、解读和「帮我回」。</p>
+        </div>
+        <div class="lab-status glass" id="lab-status" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="lab-status-text">内置示例</span>
+        </div>
+      </div>
+
+      <div class="switch glass lab-tabs" id="lab-tabs" role="tablist" aria-label="功能体验切换" hidden>
+        <button type="button" role="tab" id="tab-panel" aria-selected="true" aria-controls="pane-panel" data-pane="panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 2L9 5M2 5L15.5 5M12.5 5C11 9.25 7.6 13.75 2.4 17M5.1 8.5L11 15.25M12.5 22L17.25 10.5L22 22M14.15 18L20.35 18"/></svg>划词与浮窗
+        </button>
+        <button type="button" role="tab" id="tab-ocr" aria-selected="false" aria-controls="pane-ocr" data-pane="ocr">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1.5"/></svg>截图与 OCR
+        </button>
+        <button type="button" role="tab" id="tab-inplace" aria-selected="false" aria-controls="pane-inplace" data-pane="inplace">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>原处润色与翻译
+        </button>
+        <button type="button" role="tab" id="tab-document" aria-selected="false" aria-controls="pane-document" data-pane="document">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3h9l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg>文档阅读器
+        </button>
+        <button type="button" role="tab" id="tab-api" aria-selected="false" aria-controls="pane-api" data-pane="api">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>开放服务与 Agent
+        </button>
+      </div>
+
+      <noscript>
+        <p class="lab-noscript">开启 JavaScript 即可在浏览器中体验示例。下方提供快捷键和安装说明。</p>
+      </noscript>
+
+      <div class="lab-stage" id="lab-stage" hidden>
+        <!-- Mode 1: Selection Bar + Floating Translation Panel -->
+        <div class="lab-pane" id="pane-panel" role="tabpanel" aria-labelledby="tab-panel">
+          <div class="lab-split">
+            <div class="lab-surface reading-surface">
+              <div class="bar-row">
+                <div class="pill-group" id="sample-scenes" role="group" aria-label="示例文本">
+                  <button type="button" aria-pressed="true" data-scene="email">英文邮件</button>
+                  <button type="button" aria-pressed="false" data-scene="release">技术文档</button>
+                  <button type="button" aria-pressed="false" data-scene="essay">长难句</button>
+                  <button type="button" aria-pressed="false" data-scene="custom">自由输入</button>
+                </div>
+                <span class="micro-hint">拖选任意词句，或点高亮短句</span>
+              </div>
+
+              <div class="reading-canvas" id="reading-canvas">
+                <div class="reading-meta" id="reading-meta"></div>
+                <div class="reading-body" id="reading-body"></div>
+                <div class="custom-box" id="custom-box" hidden>
+                  <label class="sr-only" for="custom-input">输入想测试的英文或中文文本</label>
+                  <textarea id="custom-input" rows="5" placeholder="输入任意英文或中文句子，按 ⌘/Ctrl + Enter 或点击下方按钮立即在浮窗查看译文、解读与改写…"></textarea>
+                  <div class="custom-actions">
+                    <button type="button" class="mini-btn accent-btn" id="custom-run">翻译这段文字</button>
+                    <button type="button" class="mini-btn" id="custom-sample">填入示例句</button>
+                  </div>
+                </div>
+
+                <!-- Floating Selection Bar (appears on drag-select) -->
+                <div class="selection-bar glass" id="selection-bar" role="toolbar" aria-label="划词条" hidden>
+                  <button type="button" data-bar-act="translate" title="翻译选区">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 2L9 5M2 5L15.5 5M12.5 5C11 9.25 7.6 13.75 2.4 17M5.1 8.5L11 15.25M12.5 22L17.25 10.5L22 22M14.15 18L20.35 18"/></svg><span>翻译</span>
+                  </button>
+                  <button type="button" data-bar-act="rewrite" title="润色改写">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg><span>改进</span>
+                  </button>
+                  <span class="bar-sep" aria-hidden="true"></span>
+                  <button type="button" data-bar-act="speak" title="朗读选区" aria-label="朗读选区">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/></svg>
+                  </button>
+                  <button type="button" data-bar-act="copy" title="复制选区" aria-label="复制选区">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Authentic RiboTran Floating Panel -->
+            <div class="panel-column">
+            <div class="float-panel" id="float-panel" aria-live="polite">
+              <div class="panel-handle" aria-hidden="true"><span></span></div>
+
+              <div class="panel-source-wrap" id="panel-source-wrap" hidden>
+                <label class="sr-only" for="panel-source-input">原文编辑</label>
+                <textarea id="panel-source-input" rows="2"></textarea>
+                <div class="panel-source-bar">
+                  <span class="micro-hint">修改原文后按回车或点重译</span>
+                  <button type="button" class="mini-btn accent-btn" id="panel-retranslate">重译</button>
+                </div>
+              </div>
+
+              <div class="panel-head-meta">
+                <span class="engine-badge" id="panel-engine-badge">本机 AI · 简体中文</span>
+                <button type="button" class="mini-btn" id="panel-live" hidden>使用本机翻译</button>
+                <span class="pine-wait" id="pine-wait" hidden>
+                  <i class="pine-a"></i><i class="pine-b"></i><span id="pine-label">正在翻译</span>
+                </span>
+              </div>
+
+              <div class="panel-output" id="panel-output"></div>
+              <div class="panel-parallel" id="panel-parallel" hidden></div>
+
+              <!-- Expandable sub-panels inside the floating window -->
+              <div class="panel-drawer" id="drawer-explain" hidden>
+                <div class="drawer-title">语境解读与自然译法</div>
+                <div class="drawer-body" id="explain-body"></div>
+              </div>
+
+              <div class="panel-drawer" id="drawer-rewrite" hidden>
+                <div class="drawer-title">改写语气</div>
+                <div class="chip-row" id="rewrite-tones">
+                  <button type="button" data-tone="concise">精简</button>
+                  <button type="button" data-tone="formal">正式</button>
+                  <button type="button" data-tone="casual">口语</button>
+                </div>
+                <form class="inline-form" id="rewrite-form">
+                  <input type="text" id="rewrite-input" placeholder="或输入改写要求，例如：更有礼貌、适合发邮件…">
+                  <button type="submit" class="mini-btn accent-btn">生成</button>
+                </form>
+              </div>
+
+              <div class="panel-drawer" id="drawer-reply" hidden>
+                <div class="drawer-title">帮我回 · 用对方的语言起草</div>
+                <div class="chip-row" id="reply-intents">
+                  <button type="button" data-intent="accept">答应</button>
+                  <button type="button" data-intent="decline">委婉推辞</button>
+                  <button type="button" data-intent="time">询问时间</button>
+                  <button type="button" data-intent="later">稍后回复</button>
+                </div>
+                <form class="inline-form" id="reply-form">
+                  <input type="text" id="reply-input" placeholder="用中文写大意，例如：周五十二点可以，但我一点半要开会">
+                  <button type="submit" class="mini-btn accent-btn">起草</button>
+                </form>
+              </div>
+
+              <div class="panel-drawer" id="drawer-card" hidden>
+                <div class="drawer-head">
+                  <span class="drawer-title">分享卡预览 · 480px 浅色纸面</span>
+                  <button type="button" class="mini-btn accent-btn" id="card-download">下载 PNG</button>
+                </div>
+                <canvas id="share-card-canvas" width="960" height="520" class="card-preview"></canvas>
+              </div>
+
+              <!-- Authentic bottom action bar -->
+              <div class="panel-actions">
+                <div class="panel-actions-left">
+                  <button type="button" class="icon-btn" id="act-source" title="展开原文与编辑" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="act-speak" title="朗读译文" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="act-explain" title="解读短语 (⌘E)" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="act-rewrite" title="改写 (⌘K)" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 4l5 5L8 21H3v-5L15 4Z"/><path d="M13 6l5 5"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="act-reply" title="帮我回" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9h12a6 6 0 0 1 6 6v6M9 3L3 9l6 6"/></svg>
+                  </button>
+                </div>
+                <div class="panel-actions-right">
+                  <div class="version-nav" id="version-nav" hidden>
+                    <button type="button" class="icon-btn" id="ver-prev" aria-label="上一版本">‹</button>
+                    <span id="ver-label">1 / 1</span>
+                    <button type="button" class="icon-btn" id="ver-next" aria-label="下一版本">›</button>
+                  </div>
+                  <button type="button" class="icon-btn" id="act-copy" title="复制结果" aria-label="复制结果">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                  <button type="button" class="icon-btn" id="act-more" title="语言、引擎与分享卡" aria-expanded="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Authentic "..." secondary row -->
+              <div class="panel-more" id="panel-more" hidden>
+                <label class="select-chip">
+                  <span>目标</span>
+                  <select id="panel-lang">
+                    <option value="zh-CN">简体中文</option>
+                    <option value="zh-TW">繁體中文</option>
+                    <option value="en">English</option>
+                    <option value="ja">日本語</option>
+                    <option value="ko">한국어</option>
+                  </select>
+                </label>
+                <label class="select-chip">
+                  <span>引擎</span>
+                  <select id="panel-engine">
+                    <option value="local">本机 AI</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="ecdict">离线英汉词典</option>
+                    <option value="parallel">并行翻译对比</option>
+                  </select>
+                </label>
+                <button type="button" class="mini-btn" id="act-retry">重试</button>
+                <button type="button" class="mini-btn" id="act-card">分享卡</button>
+              </div>
+            </div>
+            <div class="panel-cues" id="panel-cues" role="group" aria-label="快捷功能体验">
+              <span class="micro-hint">直接试试：</span>
+              <button type="button" data-cue="explain">短语解读</button>
+              <button type="button" data-cue="rewrite">三种语气改写</button>
+              <button type="button" data-cue="reply">中文起草英文回复</button>
+              <button type="button" data-cue="parallel">并行翻译对比</button>
+              <button type="button" data-cue="card">导出分享卡</button>
+            </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 2: Screen Capture + OCR + QR -->
+        <div class="lab-pane" id="pane-ocr" role="tabpanel" aria-labelledby="tab-ocr" hidden>
+          <div class="lab-split">
+            <div class="lab-surface">
+              <div class="bar-row">
+                <div class="pill-group" id="ocr-scenes" role="group" aria-label="截图场景">
+                  <button type="button" aria-pressed="true" data-ocr-scene="error">报错弹窗</button>
+                  <button type="button" aria-pressed="false" data-ocr-scene="menu">菜单卡片</button>
+                  <button type="button" aria-pressed="false" data-ocr-scene="qr">二维码名片</button>
+                </div>
+                <button type="button" class="mini-btn" id="ocr-quick">一键框选</button>
+              </div>
+
+              <div class="ocr-viewport" id="ocr-viewport" tabindex="0" aria-label="在画面上按住拖动框选识别区域">
+                <div class="ocr-scene" id="ocr-scene-render"></div>
+                <div class="ocr-rect" id="ocr-rect" hidden></div>
+                <div class="ocr-hint-badge" id="ocr-hint-badge">按住鼠标拖动框选任意区域，松开即识别</div>
+              </div>
+            </div>
+
+            <div class="lab-surface ocr-result-surface">
+              <div class="bar-row">
+                <span class="drawer-title">识别与译文</span>
+                <label class="select-chip">
+                  <span>引擎</span>
+                  <select id="ocr-engine">
+                    <option value="system">系统 OCR（本机）</option>
+                    <option value="rapid">Rapid OCR（内置）</option>
+                    <option value="glm">GLM-OCR（Ollama）</option>
+                  </select>
+                </label>
+              </div>
+              <div class="ocr-meta-row" id="ocr-meta-row">已选区域 · 准备就绪</div>
+              <div class="ocr-block">
+                <div class="block-label" id="ocr-raw-label">识别原文</div>
+                <pre class="ocr-text" id="ocr-raw"></pre>
+              </div>
+              <div class="ocr-block">
+                <div class="block-label">即时译文</div>
+                <div class="ocr-trans" id="ocr-trans"></div>
+              </div>
+              <div class="ocr-footer">
+                <button type="button" class="mini-btn" id="ocr-copy-raw">复制原文</button>
+                <button type="button" class="mini-btn" id="ocr-copy-trans">复制译文</button>
+                <button type="button" class="mini-btn accent-btn" id="ocr-to-panel">送到浮窗解读</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 3: In-place Polish & Layer Translation -->
+        <div class="lab-pane" id="pane-inplace" role="tabpanel" aria-labelledby="tab-inplace" hidden>
+          <div class="lab-split">
+            <div class="lab-surface">
+              <div class="bar-row">
+                <span class="drawer-title">选区润色并写回原处 <kbd>⌥F</kbd></span>
+                <div class="pill-group" id="polish-tones" role="group" aria-label="润色风格">
+                  <button type="button" aria-pressed="true" data-polish="tech">清晰技术</button>
+                  <button type="button" aria-pressed="false" data-polish="polite">礼貌邮件</button>
+                  <button type="button" aria-pressed="false" data-polish="short">简明直接</button>
+                </div>
+              </div>
+              <div class="composer-card">
+                <div class="composer-bar">
+                  <span>草稿编辑器</span>
+                  <button type="button" class="text-link" id="polish-next-sample">换一段草稿</button>
+                </div>
+                <label class="sr-only" for="polish-editor">待润色草稿</label>
+                <textarea id="polish-editor" rows="5"></textarea>
+                <div class="composer-foot">
+                  <span class="micro-hint" id="polish-status">选中句子或直接点击右侧按钮体验原地写回</span>
+                  <div class="composer-btns">
+                    <button type="button" class="mini-btn" id="polish-undo" hidden>还原原句</button>
+                    <button type="button" class="mini-btn accent-btn" id="polish-run">润色并写回原处</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="lab-surface">
+              <div class="bar-row">
+                <span class="drawer-title">原处翻译与网页双语 <kbd>⌥D</kbd></span>
+                <div class="pill-group" id="layer-mode" role="group" aria-label="网页翻译模式">
+                  <button type="button" aria-pressed="false" data-layer="original">原文</button>
+                  <button type="button" aria-pressed="true" data-layer="bilingual">双语</button>
+                  <button type="button" aria-pressed="false" data-layer="translated">译文</button>
+                </div>
+              </div>
+              <div class="layer-browser">
+                <div class="browser-chrome">
+                  <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                  <span class="chrome-url">blog.ribotran.local/release-notes</span>
+                  <span class="chrome-progress" id="layer-progress">已译 3 / 3 段</span>
+                </div>
+                <article class="layer-article" id="layer-article" lang="en"></article>
+                <div class="layer-tip">悬停并点击任意段落可单独切换该段（对应 ⌥D），顶部切换整窗模式（对应 ⇧⌥D / 浏览器扩展）。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mode 4: Document Translation Reader -->
+        <div class="lab-pane" id="pane-document" role="tabpanel" aria-labelledby="tab-document" hidden>
+          <div class="lab-surface doc-window">
+            <div class="doc-toolbar">
+              <div class="doc-left">
+                <label class="select-chip">
+                  <span>文档</span>
+                  <select id="doc-select">
+                    <option value="release">RiboTran 发行说明.md</option>
+                    <option value="paper">端侧翻译论文摘要.txt</option>
+                    <option value="spec">开放接口规范.md</option>
+                  </select>
+                </label>
+                <label class="mini-btn file-btn">
+                  <span>打开本地 .md / .txt</span>
+                  <input type="file" id="doc-upload" accept=".md,.txt,.markdown,text/plain,text/markdown" hidden>
+                </label>
+                <span class="micro-hint" id="doc-progress">4 / 4 段已完成</span>
+              </div>
+              <div class="doc-right">
+                <div class="pill-group" id="doc-layouts" role="group" aria-label="文档阅读模式">
+                  <button type="button" aria-pressed="false" data-doc-layout="translation">译文</button>
+                  <button type="button" aria-pressed="true" data-doc-layout="bilingual">双语</button>
+                  <button type="button" aria-pressed="false" data-doc-layout="side">并排</button>
+                </div>
+                <button type="button" class="mini-btn accent-btn" id="doc-export">另存 .md</button>
+              </div>
+            </div>
+            <div class="doc-reader" id="doc-reader" data-layout="bilingual"></div>
+          </div>
+        </div>
+
+        <!-- Mode 5: Open Service, MCP & Local HTTP API -->
+        <div class="lab-pane" id="pane-api" role="tabpanel" aria-labelledby="tab-api" hidden>
+          <div class="lab-surface agent-start">
+            <div>
+              <h3>把任务发给 Agent</h3>
+              <p>把接入说明粘贴到本机 Agent 对话里，再加上你的任务。比如可以这样说。</p>
+              <p class="agent-example">给我的阅读器加上离线查词。选中英文单词时显示中文释义，用 apple 验证。</p>
+            </div>
+            <button type="button" class="mini-btn accent-btn" id="agent-copy">复制给 Agent</button>
+            <p id="agent-hint" role="status">常用 Codex 或 Claude Code？在桌面端「开放服务 → 接入与权限」安装技能，之后直接说需求。</p>
+          </div>
+          <details id="api-debug">
+            <summary>手动调试接口</summary>
+            <div class="lab-split api-split">
+              <div class="lab-surface">
+                <div class="bar-row">
+                  <span class="drawer-title">开放服务 · 16 个工具</span>
+                  <div class="pill-group" id="api-conn-mode" role="group" aria-label="连接方式">
+                    <button type="button" aria-pressed="true" data-conn="demo">网页演示</button>
+                    <button type="button" aria-pressed="false" data-conn="local">连接本机</button>
+                  </div>
+                </div>
+
+                <div class="local-connect" id="local-connect" hidden>
+                  <div class="connect-grid">
+                    <label class="field-mini">
+                      <span>本机端口</span>
+                      <input type="number" id="local-port" value="60828" min="1" max="65535" step="1">
+                    </label>
+                    <label class="field-mini">
+                      <span>访问令牌（可选）</span>
+                      <input type="password" id="local-token" placeholder="按需填写" autocomplete="off" spellcheck="false">
+                    </label>
+                    <button type="button" class="mini-btn accent-btn" id="local-probe">测试连接</button>
+                  </div>
+                  <div class="origin-row">
+                    <span class="micro-hint" id="local-guide"></span>
+                    <button type="button" class="mini-btn" id="copy-origin">复制来源</button>
+                  </div>
+                  <p class="micro-hint" id="local-hint" role="status"></p>
+                  <a id="open-console" class="console-link" target="_blank" rel="noopener noreferrer" hidden>直接打开本机试用台 ↗</a>
+                </div>
+
+                <div class="mcp-strip">
+                  <span class="micro-hint">Agent 接入 · 只读，默认仅本机</span>
+                  <div class="mcp-btns">
+                    <button type="button" class="mini-btn" id="copy-mcp-json">复制 MCP 配置</button>
+                    <button type="button" class="mini-btn" id="copy-codex-cmd">复制 Codex 命令</button>
+                  </div>
+                </div>
+
+                <p class="micro-hint" id="mcp-tip"></p>
+                <select id="api-tool-choice" aria-label="选择接口工具"></select>
+                <div class="tool-grid" id="api-tools" role="group" aria-label="接口工具列表" data-ocr="{{ocr}}" data-qr="{{qr}}"></div>
+              </div>
+
+              <div class="lab-surface api-console">
+                <div class="bar-row">
+                  <div class="endpoint-tag">
+                    <span class="http-method" id="api-method">POST</span>
+                    <code id="api-path">/v1/lookup</code>
+                  </div>
+                  <div class="composer-btns">
+                    <button type="button" class="mini-btn" id="api-copy-curl">复制 curl</button>
+                    <button type="button" class="mini-btn accent-btn" id="api-send">发送请求</button>
+                  </div>
+                </div>
+                <div class="ocr-block">
+                  <div class="drawer-head">
+                    <label class="block-label" for="api-req-body">请求体 · JSON</label>
+                    <button type="button" class="mini-btn" id="api-reset">恢复示例</button>
+                  </div>
+                  <textarea class="code-area" id="api-req-body" rows="5" spellcheck="false"></textarea>
+                </div>
+                <div class="ocr-block">
+                  <div class="drawer-head">
+                    <span class="block-label">返回结果</span>
+                    <span class="micro-hint" id="api-latency" role="status">就绪</span>
+                  </div>
+                  <pre class="code-out" id="api-res-body"></pre>
+                  <div class="api-media" id="api-media" hidden></div>
+                  <p class="micro-hint api-tip" id="api-tip"></p>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" id="shortcuts" aria-labelledby="keys-title">
+      <div><h2 id="keys-title">手留在键盘上</h2>
+        <p>点任一行试用对应示例。桌面端可在「设置 → 触发」改键。</p>
+        <div class="switch glass" id="platforms" role="group" aria-label="快捷键平台" hidden>
+          <button type="button" aria-pressed="true" data-os="mac">macOS</button>
+          <button type="button" aria-pressed="false" data-os="win">Windows</button>
+        </div>
+        <noscript>Windows 请将 ⌥ 替换为 Ctrl + Alt，⇧ 为 Shift。</noscript>
+      </div>
+      <dl class="keys">
+        <div data-try="panel"><dt>翻译选中的文字</dt><dd><kbd aria-label="Option">⌥</kbd><kbd>A</kbd></dd></div>
+        <div data-try="ocr"><dt>框选屏幕，识别并翻译</dt><dd><kbd aria-label="Option">⌥</kbd><kbd>S</kbd></dd></div>
+        <div data-try="polish"><dt>润色选区并写回原处</dt><dd><kbd aria-label="Option">⌥</kbd><kbd>F</kbd></dd></div>
+        <div data-try="layer"><dt>原处翻译指针下的段落</dt><dd><kbd aria-label="Option">⌥</kbd><kbd>D</kbd></dd></div>
+        <div data-try="layer-all"><dt>原处翻译整个窗口</dt><dd><kbd aria-label="Shift">⇧</kbd><kbd aria-label="Option">⌥</kbd><kbd>D</kbd></dd></div>
+      </dl>
+    </section>
+    <section class="wrap section" id="download" aria-labelledby="downloads-title">
+      <div><h2 id="downloads-title">{{download_heading}}</h2>{{status}}
+        <p class="repository"><a href="https://github.com/codephage2020/RiboTran">github.com/codephage2020/RiboTran</a></p>
+      </div>
+      <ul class="packages">{{packages}}</ul>
+    </section>
+    <section class="wrap section" id="faq" aria-labelledby="faq-title">
+      <h2 id="faq-title">常见问题</h2>
+      <div>
+        <details><summary>能离线使用吗？</summary>
+          <p>内置 ECDICT 支持离线查词，系统 OCR 和语音可在本机运行。在「翻译」和「动作」中分别选择已下载的 Qwen3，就能在本机翻译和写作。也可选用 TranslateGemma 翻译、Rapid 或 GLM-OCR 识别、Kokoro 或 Phonon 朗读。在支持 Apple Intelligence 的 Mac 上还可使用系统 AI。</p>
+        </details>
+        <details><summary>怎么让 Agent 或其他应用调用 RiboTran？</summary>
+          <p>在「开放服务 → 我的服务」选择和验证默认服务。点「复制给 Agent」，把说明和任务一起发给本机 Agent。单独发送说明会用内置词典查 apple。常用 Codex 或 Claude Code 时，可在「开放服务 → 接入与权限」安装技能。「更多接入方式」提供 MCP、命令行和 HTTP。</p>
+        </details>
+        <details><summary>升级后需要重新填写密钥吗？</summary>
+          <p>同一系统账户升级时，RiboTran 沿用已保存的服务和密钥。macOS 可能再次请求钥匙串授权。核对应用和条目后确认访问。如遇「密钥读取失败」，在「我的服务」点「重试」并按提示处理。</p>
+        </details>
+        <details><summary>哪些内容会发送到外部服务？</summary>
+          <p>选择在线服务后，应用会把处理所需的文字发送给相应的服务商。开启并行翻译时，多个已选服务都会收到原文。系统 OCR 与 Rapid OCR 在本机处理截图，选择云端 OCR 或图片翻译时，截图会发送到所选服务。剪贴板翻译默认关闭。</p>
+        </details>
+        <details><summary>划词和截图需要哪些权限？</summary>
+          <p>在 Mac 的「系统设置 → 隐私与安全性」中，按需允许 RiboTran 使用辅助功能和屏幕录制。前者用于读取选区和写回，后者用于截图识别。需要时按系统提示重新打开应用。</p>
+        </details>
+        <details><summary>怎么临时切换语言？</summary>
+          <p>按 <kbd aria-label="Command">⌘</kbd><kbd>L</kbd>（Windows 用 <kbd>Ctrl</kbd><kbd>L</kbd>）选择目标语言。也可以点浮窗右下角的「…」切换语言或翻译引擎。RiboTran 会直接重译，下一次划词恢复默认设置。要长期使用同一组语言，在设置的「翻译」页选择。</p>
+        </details>
+        <details><summary>怎么翻译网页和文件？</summary>
+          <p>把扩展压缩包解压，在 Chrome 或 Edge 的扩展管理页启用开发者模式，加载解压后的文件夹。启动桌面端，在「设置 → 开放服务」开启服务并使用默认端口 60828，再从扩展里选择译文或双语。处理文件时，从菜单栏或系统托盘选择「翻译文件…」，在文档窗口另存结果。</p>
+        </details>
+        <details><summary>如何核对安装包？</summary>
+          <p>下载对应的 SHA-256 校验文件。在 macOS 终端运行 <code>shasum -a 256 文件路径</code>，或在 Windows PowerShell 中运行 <code>Get-FileHash 文件路径</code>。核对结果与校验文件里的第一列完全一致后再安装。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a class="wordmark" href="#top"><img width="28" height="28" alt="" src="./brand.svg">RiboTran</a>
+    <a href="https://github.com/codephage2020/RiboTran/blob/main/docs/usage.md">使用指南</a>
+    <a href="https://github.com/codephage2020/RiboTran/issues">反馈问题</a>
+    <a href="#top">回到顶部 ↑</a>
+  </footer>
+  <dialog aria-label="放大查看实机截图">
+    <form method="dialog"><button class="glass" aria-label="关闭大图"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4L20 20M20 4L4 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></form>
+    <img alt="">
+  </dialog>
+</body>
+</html>

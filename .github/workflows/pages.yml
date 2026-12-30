@@ -1,0 +1,74 @@
+name: Publish RiboTran on GitHub Pages
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ribotran-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'codephage2020/RiboTran' && github.repository_id == '1431741099' &&
+      github.actor_id == '39155160' && github.triggering_actor == 'codephage2020' &&
+      !github.event.repository.private &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify release page
+        run: |
+          python3 scripts/test-pages.py
+          node --check pages/main.js
+      - name: Build from the latest public release
+        env:
+          EXPECTED_TAG: ${{ github.event.release.tag_name }}
+          RIBOTRAN_PAGES_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-pages.py --repository "$GITHUB_REPOSITORY" --tag "$EXPECTED_TAG"
+      # A delayed dispatch can enter the concurrency group after a newer deployment.
+      # Published releases have already been checked against the latest stable tag.
+      - name: Check the deployment source before upload
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+            [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo '::notice::Skipping a superseded manual deployment. Run Pages from the latest main to publish.'
+              exit 0
+            fi
+          fi
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+      - if: steps.source.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: build/pages
+          retention-days: 1
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

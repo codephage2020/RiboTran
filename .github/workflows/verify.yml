@@ -1,0 +1,38 @@
+name: Verify Pages and release scripts
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pages:
+    if: >-
+      github.repository_id == '1431741099' && github.ref == 'refs/heads/main' &&
+      github.actor_id == '39155160' && github.triggering_actor == 'codephage2020' &&
+      (!github.event.repository.private || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the upstream grid implementation behind the local adapter
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          with open('Cargo.lock', 'rb') as lock:
+              packages = tomllib.load(lock)['package']
+          versions = [p['version'] for p in packages if p['name'] == 'grid' and 'source' in p]
+          if not versions or any(tuple(map(int, v.split('.'))) < (1, 0, 1) for v in versions):
+              raise SystemExit('Use patched upstream grid >= 1.0.1 (GHSA-38c5-483c-4qqp)')
+          print('Registry grid versions:', versions)
+          PY
+      - run: python3 scripts/test-pages.py
+      - run: python3 scripts/test-release.py
+      - run: node --test scripts/test-*.cjs
+      - run: node --check pages/main.js
+      - run: for f in packaging/browser-extension/*.js; do node --check "$f"; done
+      - run: python3 scripts/build-pages.py

@@ -1,0 +1,215 @@
+//! Text recognition with PP-OCR models that run here, through the pure Rust `rten` engine.
+//!
+//! The models come from the RapidOCR collection on ModelScope. They are downloaded once into
+//! the app data directory, and from then on a screenshot never leaves the machine.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::translate::{HttpRequest, ServiceError, send_bytes_within};
+
+/// Validate the detector, recognizer and dictionary together before loading them.
+const FILES: &[(&str, &str, &str)] = &[
+    (
+        "det.onnx",
+        "onnx%2FPP-OCRv6%2Fdet%2FPP-OCRv6_det_tiny.onnx",
+        "f42c0fbd294d95eac1a550e131b277dac97462c8025fa4b6c3cec1b7894bd3d5",
+    ),
+    (
+        "rec.onnx",
+        "onnx%2FPP-OCRv6%2Frec%2FPP-OCRv6_rec_tiny.onnx",
+        "e16e242de5937ad92609223f19bc2aff3727ee40b095f996907c24749bad251b",
+    ),
+    (
+        "dict.txt",
+        "paddle%2FPP-OCRv6%2Frec%2FPP-OCRv6_rec_tiny%2Fppocrv6_tiny_dict.txt",
+        "c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd",
+    ),
+];
+
+/// A few megabytes on a slow connection needs more than the request timeout.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+const BASE: &str =
+    "https://www.modelscope.cn/api/v1/models/RapidAI/RapidOCR/repo?Revision=master&FilePath=";
+
+pub fn models_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("RiboTran")
+        .join("models")
+        .join("ppocrv6-tiny")
+}
+
+// RustO reuses mutable inference buffers. Serialize access and leave the slot empty
+// on a failed setup so a later request can retry without restarting the application.
+static ENGINE: Mutex<Option<rusto::RustO>> = Mutex::new(None);
+
+fn load(download_missing: bool) -> Result<rusto::RustO, ServiceError> {
+    let dir = ensure_models(download_missing)?;
+    rusto::RustO::initialize(rusto::InitializeConfig::ppv6(
+        dir.join("det.onnx"),
+        dir.join("rec.onnx"),
+        dir.join("dict.txt"),
+    ))
+    .map_err(|_| ServiceError::Decode("本机 OCR 启动失败，请检查识别模型文件。".into()))
+}
+
+/// Verify the cache without creating directories, downloading or warming the engine.
+pub fn check_files() -> Result<(), ServiceError> {
+    ensure_models(false).map(|_| ())
+}
+
+fn with_engine<T>(
+    download_missing: bool,
+    run: impl FnOnce(&mut rusto::RustO) -> T,
+) -> Result<T, ServiceError> {
+    let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = match slot.as_mut() {
+        Some(engine) => engine,
+        None => slot.insert(load(download_missing)?),
+    };
+    Ok(run(engine))
+}
+
+pub fn prepare(download_missing: bool) -> Result<(), ServiceError> {
+    with_engine(download_missing, |_| ())
+}
+
+pub fn recognize(image: &[u8]) -> Result<String, ServiceError> {
+    let source = rusto::ImageSource::Bytes(image.to_vec());
+    let result = with_engine(true, |engine| {
+        engine.detect_text(&source, &rusto::OcrRunOptions::default())
+    })?
+    .map_err(|error| {
+        ServiceError::Decode(
+            match error {
+                rusto::EngineError::ImageError(_) => {
+                    "无法读取图片，请使用有效的 PNG 或 JPEG 文件。"
+                }
+                _ => "本机 OCR 处理失败，请检查识别模型或更换图片。",
+            }
+            .into(),
+        )
+    })?;
+    let text = match result {
+        rusto::DetectTextResult::Structured(items) => items
+            .iter()
+            .map(|item| item.text.trim())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        rusto::DetectTextResult::Spatial(text) => text.trim().to_string(),
+    };
+    if text.is_empty() {
+        return Err(ServiceError::Decode(
+            "本机 OCR 没有识别到文字。".to_string(),
+        ));
+    }
+    Ok(text)
+}
+
+fn valid(bytes: &[u8], expected: &str) -> bool {
+    format!("{:x}", Sha256::digest(bytes)) == expected
+}
+
+fn ensure_models(download_missing: bool) -> Result<PathBuf, ServiceError> {
+    let dir = models_dir();
+    for (name, path, digest) in FILES {
+        let file = dir.join(name);
+        if file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024)
+            && std::fs::read(&file).is_ok_and(|bytes| valid(&bytes, digest))
+        {
+            continue;
+        }
+        if !download_missing {
+            return Err(ServiceError::Decode(
+                "请先在设置的「截图」中准备 Rapid OCR 模型。".into(),
+            ));
+        }
+        std::fs::create_dir_all(&dir).map_err(|_| {
+            ServiceError::Decode("无法创建 OCR 模型目录，请检查存储位置和写入权限。".into())
+        })?;
+        download(&format!("{BASE}{path}"), &file, digest)?;
+    }
+    Ok(dir)
+}
+
+/// Write beside the target and rename, so an interrupted download never looks complete.
+fn download(url: &str, file: &Path, digest: &str) -> Result<(), ServiceError> {
+    let request = HttpRequest::get(url);
+    let bytes = send_bytes_within(&request, DOWNLOAD_TIMEOUT).map_err(|error| {
+        ServiceError::Decode(match error {
+            ServiceError::Http { status: 404, .. } => {
+                "下载 OCR 模型失败，找不到模型文件，请检查应用更新。".into()
+            }
+            _ => format!("下载 OCR 模型失败：{}", error.explanation()),
+        })
+    })?;
+    if !valid(&bytes, digest) {
+        return Err(ServiceError::Decode(format!(
+            "OCR 模型 {} 校验失败，请检查网络或更新应用。",
+            file.file_name().unwrap_or_default().to_string_lossy()
+        )));
+    }
+    write_model_file(file, &bytes)
+}
+
+fn write_model_file(file: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+    let dir = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut partial = tempfile::NamedTempFile::new_in(dir).map_err(|_| {
+        ServiceError::Decode("无法写入 OCR 模型，请检查磁盘空间和写入权限。".into())
+    })?;
+    partial
+        .write_all(bytes)
+        .and_then(|()| partial.as_file().sync_all())
+        .map_err(|_| {
+            ServiceError::Decode("无法写入 OCR 模型，请检查磁盘空间和写入权限。".into())
+        })?;
+    partial
+        .persist(file)
+        .map_err(|_| ServiceError::Decode("无法保存 OCR 模型，请检查目录权限。".into()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_models_live_under_the_app_data_directory() {
+        let dir = models_dir();
+        assert!(dir.ends_with("RiboTran/models/ppocrv6-tiny"));
+    }
+
+    #[test]
+    fn every_model_file_has_a_repository_path() {
+        assert_eq!(FILES.len(), 3);
+        assert_eq!(
+            FILES.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),
+            ["det.onnx", "rec.onnx", "dict.txt"]
+        );
+        for (_, _, digest) in FILES {
+            assert_eq!(digest.len(), 64);
+            assert!(!valid(&[0; 4096], digest));
+        }
+    }
+
+    #[test]
+    fn model_writes_replace_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dict.txt");
+        write_model_file(&target, b"hello model").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello model");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

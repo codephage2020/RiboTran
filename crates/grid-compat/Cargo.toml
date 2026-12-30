@@ -1,0 +1,14 @@
+[package]
+name = "grid"
+version = "0.18.0+ribotran.1"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Forward Taffy's grid 0.18 API to the patched upstream Grid type"
+
+[features]
+default = ["std"]
+std = ["upstream/std"]
+
+[dependencies]
+upstream = { package = "grid", version = "1.0.1", default-features = false }

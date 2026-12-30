@@ -1,0 +1,46 @@
+[package]
+name = "ribotran-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+hmac.workspace = true
+base64.workspace = true
+whatlang.workspace = true
+regex = "1"
+uuid.workspace = true
+url.workspace = true
+dirs.workspace = true
+time.workspace = true
+unicode-segmentation.workspace = true
+ureq.workspace = true
+keyring.workspace = true
+rqrr.workspace = true
+rusto-rs.workspace = true
+image.workspace = true
+zip.workspace = true
+roxmltree.workspace = true
+encoding_rs.workspace = true
+chardetng.workspace = true
+pdf-extract.workspace = true
+same-file = "1"
+tempfile = "3"
+semver = "1"
+scraper = { version = "0.24", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The native keyring backend returns this error type. Keep OSStatus codes
+# for actionable feedback without passing through arbitrary error payloads.
+security-framework = "3"
+
+[dev-dependencies]
+qrcodegen = "1"

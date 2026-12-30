@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="glass" x1=".3" y1="0" x2=".62" y2="1">
+      <stop stop-color="#f9fcff" stop-opacity=".94"/>
+      <stop offset=".36" stop-color="#eaf2ff" stop-opacity=".8"/>
+      <stop offset=".68" stop-color="#f7fbff" stop-opacity=".88"/>
+      <stop offset=".9" stop-color="#fff9f5" stop-opacity=".84"/>
+      <stop offset="1" stop-color="#e1ecff" stop-opacity=".93"/>
+    </linearGradient>
+    <radialGradient id="sky" cx=".22" cy=".37" r=".56">
+      <stop stop-color="#8da8ff" stop-opacity=".29"/>
+      <stop offset="1" stop-color="#8da8ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sun" cx=".78" cy=".67" r=".52">
+      <stop stop-color="#ffb77e" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#ffb77e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1=".38" y1="0" x2=".68" y2="1">
+      <stop stop-color="#fff" stop-opacity=".99"/>
+      <stop offset=".2" stop-color="#fff" stop-opacity=".7"/>
+      <stop offset=".49" stop-color="#fff" stop-opacity=".08"/>
+      <stop offset=".8" stop-color="#fff" stop-opacity=".44"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".95"/>
+    </linearGradient>
+    <linearGradient id="edge" x1=".22" y1="0" x2=".6" y2="1">
+      <stop stop-color="#789aca" stop-opacity=".47"/>
+      <stop offset=".36" stop-color="#7b91bd" stop-opacity=".51"/>
+      <stop offset=".67" stop-color="#8991b3" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#858aa9" stop-opacity=".65"/>
+    </linearGradient>
+    <linearGradient id="refraction" x1=".13" y1="0" x2=".7" y2="1">
+      <stop stop-color="#7598d5" stop-opacity=".3"/>
+      <stop offset=".38" stop-color="#a9bef7" stop-opacity=".35"/>
+      <stop offset=".58" stop-color="#d4a8c1" stop-opacity=".12"/>
+      <stop offset=".8" stop-color="#bb9da3" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#687cb4" stop-opacity=".48"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1=".5" x2="1" y2=".15">
+      <stop stop-color="#fff" stop-opacity=".54"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity="0.19"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".69"/>
+    </linearGradient>
+    <filter id="diffuse" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+
+    <linearGradient id="blue" x1=".12" y1="1" x2=".7" y2="0">
+      <stop stop-color="#6066d1" stop-opacity=".96"/>
+      <stop offset=".32" stop-color="#6283ec" stop-opacity=".95"/>
+      <stop offset=".64" stop-color="#7ca5fb" stop-opacity=".87"/>
+      <stop offset=".86" stop-color="#a5bfff" stop-opacity=".77"/>
+      <stop offset="1" stop-color="#747dde" stop-opacity=".97"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".03" y1=".94" x2=".73" y2="0">
+      <stop stop-color="#df7b4c" stop-opacity=".96"/>
+      <stop offset=".31" stop-color="#ef8d58" stop-opacity=".95"/>
+      <stop offset=".66" stop-color="#ffa66a" stop-opacity=".91"/>
+      <stop offset=".85" stop-color="#ffbf86" stop-opacity=".83"/>
+      <stop offset="1" stop-color="#f39a5a" stop-opacity=".93"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1=".6" x2="1" y2=".42">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".38" stop-color="#fff" stop-opacity=".11"/>
+      <stop offset=".69" stop-color="#fff" stop-opacity=".29"/>
+      <stop offset=".92" stop-color="#fff" stop-opacity=".68"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".88"/>
+    </linearGradient>
+    <linearGradient id="glint" x1=".21" y1="0" x2=".5" y2="1">
+      <stop stop-color="#fff" stop-opacity=".92"/>
+      <stop offset=".22" stop-color="#fff" stop-opacity=".25"/>
+      <stop offset=".58" stop-color="#fff" stop-opacity=".05"/>
+      <stop offset=".83" stop-color="#fff" stop-opacity=".63"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".55"/>
+    </linearGradient>
+    <linearGradient id="reflection" x1=".05" y1=".95" x2=".9" y2="0">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".34" stop-color="#fff" stop-opacity=".32"/>
+      <stop offset=".65" stop-color="#fff" stop-opacity=".94"/>
+      <stop offset=".87" stop-color="#fff" stop-opacity=".65"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="softEdge" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="1.3"/>
+    </filter>
+
+    <path id="tile" d="M64 2C113 2 126 7 126 64S115 126 64 126 2 120 2 64 15 2 64 2Z"/>
+    <clipPath id="face"><use href="#tile"/></clipPath>
+    <path id="blueArc" d="M20.2 71.45C23.3 46.3 41.53 24 67.6 24C83.39 24 94.7 32.9 95.8 43.35C95.93 45.97 94.43 47.05 93.4 46.8C57.5 37.4 65.45 85.6 24.95 76.2C21.91 75.45 19.83 74.59 20.2 71.45Z"/>
+    <clipPath id="blueLensClip"><use href="#blueArc"/></clipPath>
+    <g id="blueLens">
+      <use href="#blueArc"/>
+      <g clip-path="url(#blueLensClip)">
+        <use href="#blueArc" fill="none" stroke="currentColor" stroke-width="4.2" opacity=".45" filter="url(#softEdge)"/>
+      </g>
+      <path fill="url(#fold)" d="M20.2 71.45C30.81 46.06 68.88 27.32 93.4 46.8C57.5 37.4 65.45 85.6 24.95 76.2C21.91 75.45 19.83 74.59 20.2 71.45Z"/>
+      <path fill="url(#reflection)" d="M21.5 67.45C25.4 45.35 43.9 25.16 67.6 25.16C83.11 25.16 92.9 33.67 94.45 42.9C90.9 33.29 81.7 26.43 67.6 26.43C45.8 26.43 27.9 46.78 21.5 67.45Z"/>
+      <use href="#blueArc" stroke="url(#glint)" stroke-width=".75" stroke-linejoin="round" fill="none"/>
+    </g>
+    <path id="amberArc" d="M21.6 63.45C23.9 43.07 40.46 25 63.5 25C78.34 25 88.5 30.93 90 37.9C90.18 40.45 88.66 41.45 87.65 41.25C53.1 34.05 62.25 74.85 25.8 67.65C23.11 67.1 21.32 66.22 21.6 63.45Z"/>
+    <clipPath id="amberLensClip"><use href="#amberArc"/></clipPath>
+    <g id="amberLens">
+      <use href="#amberArc"/>
+      <g clip-path="url(#amberLensClip)">
+        <use href="#amberArc" fill="none" stroke="currentColor" stroke-width="4.2" opacity=".45" filter="url(#softEdge)"/>
+      </g>
+      <path fill="url(#fold)" d="M21.6 63.45C32.5 41.92 64.53 27.69 87.65 41.25C53.1 34.05 62.25 74.85 25.8 67.65C23.11 67.1 21.32 66.22 21.6 63.45Z"/>
+      <path fill="url(#reflection)" d="M22.9 59.45C26 42.3 42.55 26.16 63.5 26.16C78.08 26.16 86.7 31.45 88.65 37.45C84.7 31.19 76.75 27.43 63.5 27.43C44.23 27.43 28.5 43.46 22.9 59.45Z"/>
+      <use href="#amberArc" stroke="url(#glint)" stroke-width=".75" stroke-linejoin="round" fill="none"/>
+    </g>
+    <linearGradient id="channel" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#fff" stop-opacity=".82"/>
+      <stop offset=".53" stop-color="#fff" stop-opacity="1"/>
+      <stop offset=".75" stop-color="#fff" stop-opacity=".76"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <use href="#tile" fill="url(#glass)"/>
+  <g clip-path="url(#face)">
+    <use href="#tile" fill="url(#sky)"/>
+    <use href="#tile" fill="url(#sun)"/>
+    <path d="M-2 85C7 86.23 17 86.46 30.5 85.81C55.5 84.6 58.37 80.12 65.19 67.25C72.01 54.38 75.58 49.72 95.1 48.66C108.72 47.92 119.5 45.39 130 37V-1H-2Z" fill="url(#sheen)"/>
+    <g transform="translate(0 3.5)" filter="url(#diffuse)">
+      <use href="#blueArc" transform="translate(64.7 64.82) rotate(-10.5) scale(.9) translate(-64 -64)" fill="#596ed4" opacity=".29"/>
+      <use href="#amberArc" transform="translate(64.7 64.82) rotate(169.5) scale(.9) translate(-64 -64)" fill="#ed8f51" opacity=".3"/>
+    </g>
+    <path d="M-2 85C7 86.23 17 86.46 30.5 85.81C55.5 84.6 58.37 80.12 65.19 67.25C72.01 54.38 75.58 49.72 95.1 48.66C108.72 47.92 119.5 45.39 130 37C119.5 46.46 108.33 49.55 95.27 50.65C76.67 52.24 74.62 55.64 67.66 68.56C60.7 81.49 55.5 87.15 30.5 87.54C17 87.75 7 86.88 -2 85Z" fill="url(#channel)" opacity="0.71"/>
+    <path d="M-2 85C7 86.23 17 86.46 30.5 85.81C55.5 84.6 58.37 80.12 65.19 67.25C72.01 54.38 75.58 49.72 95.1 48.66C108.72 47.92 119.5 45.39 130 37" stroke="url(#channel)" opacity=".32" fill="none" stroke-width=".44"/>
+    <use href="#tile" fill="none" stroke="url(#refraction)" filter="url(#diffuse)" stroke-width="10"/>
+    <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="8" opacity=".45"/>
+    <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="3.2"/>
+  </g>
+  <use href="#tile" fill="none" stroke="url(#edge)" stroke-width=".7"/>
+  <use href="#blueLens" color="#495fc4" transform="translate(64.7 64.82) rotate(-10.5) scale(.9) translate(-64 -64)" fill="url(#blue)"/>
+  <use href="#amberLens" color="#d46d3a" transform="translate(64.7 64.82) rotate(169.5) scale(.9) translate(-64 -64)" fill="url(#amber)"/>
+</svg>

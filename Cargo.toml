@@ -1,0 +1,53 @@
+[workspace]
+members = ["crates/core", "crates/macos", "crates/windows", "crates/app", "crates/grid-compat"]
+resolver = "2"
+
+# GPUI 0.2.2 pins Taffy 0.9.0, which requires the grid 0.18 API. Remove the
+# bridge once Taffy accepts grid >= 1.0.1 or drops it (GHSA-38c5-483c-4qqp).
+[patch.crates-io]
+grid = { path = "crates/grid-compat" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+whatlang = "0.16"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+dirs = "6"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
+unicode-segmentation = "1"
+ureq = { version = "3", features = ["json"] }
+keyring = "4.2"
+async-channel = "2"
+parking_lot = "0.12"
+notify = "8"
+rqrr = "0.11"
+rusto-rs = { version = "0.3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+encoding_rs = "0.8"
+chardetng = "0.1"
+pdf-extract = "0.12"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,235 @@
+name: RiboTran CI and Release
+run-name: RiboTran · ${{ inputs.mode || 'ci' }} · ${{ github.ref_name }}
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: ci 双机测试 · check 签名预检 · preview 网页演练 · draft 正式草稿 · protect 安装私有阶段的本机保护
+        type: choice
+        options: [ci, check, preview, draft, protect]
+        default: ci
+        required: true
+      revision:
+        description: 公开后必填，粘贴已审查的 main 完整 40 位提交号
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ribotran-${{ (github.event_name == 'push' || inputs.mode == 'ci') && 'verify' || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'push' || inputs.mode == 'ci' }}
+
+env:
+  RELEASE_MODE: ${{ inputs.mode || 'ci' }}
+  RIBOTRAN_RELEASE_REPO: ${{ vars.RIBOTRAN_RELEASE_REPO }}
+
+jobs:
+  preflight:
+    name: ${{ inputs.mode || 'ci' }} on ${{ matrix.os }}
+    # Personal runners accept owner pushes only while private. Once public, the
+    # owner must explicitly select the reviewed main SHA for every native run.
+    if: >-
+      github.repository == 'codephage2020/RiboTran' && github.repository_id == '1431741099' &&
+      github.repository_owner_id == '39155160' && github.actor_id == '39155160' &&
+      github.actor == 'codephage2020' && github.triggering_actor == 'codephage2020' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && github.event.repository.private == true) ||
+       (github.event_name == 'workflow_dispatch' &&
+        ((github.event.repository.private == true && !inputs.revision) ||
+         (inputs.revision == github.sha && inputs.mode != 'protect'))))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macOS, arch: ARM64, label: ribotran-mac-mini}
+          - {os: Windows, arch: X64, label: ribotran-windows}
+    runs-on: [self-hosted, "${{ matrix.os }}", "${{ matrix.arch }}", "${{ matrix.label }}"]
+    timeout-minutes: 110
+    steps:
+      - &admission
+        name: Verify the owner, repository, main and runner policy before checkout
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          # The runner registers these exact masks before its own setup messages.
+          DEVICE_MASK: ${{ runner.os == 'macOS' && secrets.RIBOTRAN_MASK_MAC_DEVICE || secrets.RIBOTRAN_MASK_WIN_DEVICE }}
+          HOME_MASK: ${{ runner.os == 'macOS' && secrets.RIBOTRAN_MASK_MAC_DIR || secrets.RIBOTRAN_MASK_WIN_DIR }}
+          TEMP_MASK: ${{ runner.os == 'macOS' && secrets.RIBOTRAN_MASK_MAC_TEMP || '' }}
+          REQUIRE_GUARD: ${{ vars.RIBOTRAN_REQUIRE_GUARD }}
+        with:
+          retries: 2
+          script: |
+            const os = require('node:os');
+            const {DEVICE_MASK, HOME_MASK, TEMP_MASK, REQUIRE_GUARD, RELEASE_MODE} = process.env;
+            const home = os.homedir(), host = os.hostname();
+            // Checkout prints the native path, the Git form and a regex-escaped form.
+            for (const value of [home, host, os.tmpdir()]) {
+              for (const path of new Set([value, value.replaceAll('\\', '/')])) {
+                core.setSecret(path);
+                core.setSecret(path.replace(/[^a-zA-Z0-9_]/g, char => '\\' + char));
+                core.setSecret(path.replaceAll('\\', '\\\\'));
+              }
+            }
+            if (!DEVICE_MASK || !HOME_MASK || HOME_MASK.toLowerCase() !== home.toLowerCase() ||
+                (process.platform === 'darwin' && !TEMP_MASK)) {
+              throw new Error('Refresh the privacy masks on the runner before building.');
+            }
+            const {data: source} = await github.rest.repos.get({...context.repo,
+              headers: {'X-GitHub-Api-Version': '2026-03-10'}});
+            const payload = context.payload;
+            const rev = payload.inputs?.revision || '';
+            if (source.id !== 1431741099 || source.owner.id !== 39155160 || payload.sender?.id !== 39155160 ||
+                source.full_name !== 'codephage2020/RiboTran' || source.has_pull_requests !== false ||
+                source.default_branch !== 'main' || source.private !== payload.repository.private ||
+                context.actor !== 'codephage2020' || process.env.GITHUB_TRIGGERING_ACTOR !== 'codephage2020' ||
+                context.ref !== 'refs/heads/main' || context.sha !== process.env.GITHUB_WORKFLOW_SHA ||
+                (rev && rev !== context.sha) ||
+                !(context.eventName === 'workflow_dispatch' || (source.private && context.eventName === 'push')) ||
+                (!source.private && (rev !== context.sha || RELEASE_MODE === 'protect'))) {
+              throw new Error('Native build denied by repository policy.');
+            }
+            if (!source.private && !['ci', 'check', 'preview', 'draft'].includes(RELEASE_MODE)) {
+              throw new Error('Unknown public build mode.');
+            }
+            if ((!source.private || REQUIRE_GUARD === 'true') &&
+                process.env.RIBOTRAN_ADMITTED !== process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT) {
+              throw new Error('Runner guard missing. Check the local installation.');
+            }
+            const ref = await github.rest.git.getRef({...context.repo, ref: 'heads/main'});
+            if (ref.data.object.sha !== context.sha) throw new Error('main moved. Review the new commit.');
+            core.info('Verified repository owner, disabled pull requests and exact main revision.');
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Validate the local policy and optionally install it while private
+        if: runner.os == 'macOS'
+        run: '"$HOME/Library/RiboTran-CI/node/bin/node" scripts/runner-guard.cjs --check'
+      - name: Validate the local policy and optionally install it while private
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $node = Join-Path $env:LOCALAPPDATA 'RiboTran-CI\runner\externals\node24\bin\node.exe'
+          & $node scripts/runner-guard.cjs --check
+          if ($LASTEXITCODE -ne 0) { throw 'Runner policy check failed.' }
+      - name: Run macOS tests, package, and exercise the app
+        if: runner.os == 'macOS' && env.RELEASE_MODE == 'ci'
+        run: |
+          scripts/ci-macos.sh check
+          scripts/ci-macos.sh lint
+          scripts/ci-macos.sh verify
+      - name: Run Windows tests, package, and exercise the app
+        if: runner.os == 'Windows' && env.RELEASE_MODE == 'ci'
+        shell: powershell
+        run: |
+          ./scripts/ci-windows.ps1 check
+          ./scripts/ci-windows.ps1 lint
+          ./scripts/ci-windows.ps1 package
+          ./scripts/ci-windows.ps1 verify
+      - name: Check version, Developer ID and Apple notary access
+        if: runner.os == 'macOS' && env.RELEASE_MODE != 'ci' && env.RELEASE_MODE != 'protect'
+        env: &apple
+          RIBOTRAN_CODESIGN_IDENTITY: ${{ vars.RIBOTRAN_CODESIGN_IDENTITY }}
+          RIBOTRAN_NOTARY_PROFILE: ${{ vars.RIBOTRAN_NOTARY_PROFILE }}
+        run: scripts/ci-macos.sh preflight
+      - name: Check Windows SDK, signing certificate and timestamp configuration
+        if: runner.os == 'Windows' && env.RELEASE_MODE != 'ci' && env.RELEASE_MODE != 'protect'
+        shell: powershell
+        env: &windows
+          RIBOTRAN_CERT_THUMBPRINT: ${{ vars.RIBOTRAN_CERT_THUMBPRINT }}
+          RIBOTRAN_TIMESTAMP_URL: ${{ vars.RIBOTRAN_TIMESTAMP_URL }}
+        run: ./scripts/ci-windows.ps1 preflight
+
+  mac:
+    name: Verify the DMG and browser extension
+    needs: preflight
+    if: inputs.mode == 'preview' || inputs.mode == 'draft'
+    runs-on: [self-hosted, macOS, ARM64, ribotran-mac-mini]
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.build.outputs.receipt }}
+    steps:
+      - *admission
+      - *checkout
+      - name: Build, test and validate on macOS
+        id: build
+        env: *apple
+        run: |
+          scripts/ci-macos.sh lint
+          scripts/ci-macos.sh release
+
+  windows:
+    name: Verify the Windows ZIP
+    needs: preflight
+    if: inputs.mode == 'preview' || inputs.mode == 'draft'
+    runs-on: [self-hosted, Windows, X64, ribotran-windows]
+    timeout-minutes: 120
+    outputs:
+      receipt: ${{ steps.build.outputs.receipt }}
+    steps:
+      - *admission
+      - *checkout
+      - name: Build, test and validate on Windows
+        id: build
+        shell: powershell
+        env: *windows
+        run: |
+          ./scripts/ci-windows.ps1 check
+          ./scripts/ci-windows.ps1 lint
+          ./scripts/ci-windows.ps1 release
+
+  # Only the small validation receipts cross machines. Each signed package stays
+  # with its native runner until both platforms pass. No Actions artifact storage.
+  assemble:
+    name: Check both receipts and stage the Mac assets
+    needs: [mac, windows]
+    runs-on: [self-hosted, macOS, ARM64, ribotran-mac-mini]
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    outputs:
+      draft: ${{ steps.stage.outputs.result }}
+    steps:
+      - *admission
+      - *checkout
+      - name: Prepare the offline page
+        if: inputs.mode == 'preview'
+        run: |
+          /usr/bin/python3 scripts/build-pages.py
+          /usr/bin/python3 scripts/release.py site
+      - name: Open a private draft and verify the first uploads
+        id: stage
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MAC_RECEIPT: ${{ needs.mac.outputs.receipt }}
+          WINDOWS_RECEIPT: ${{ needs.windows.outputs.receipt }}
+        with:
+          script: return await require('./scripts/stage-release.cjs')({github, context, core})
+
+  finish:
+    name: Stage the Windows assets and verify the entire draft
+    needs: [mac, windows, assemble]
+    runs-on: [self-hosted, Windows, X64, ribotran-windows]
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    steps:
+      - *admission
+      - *checkout
+      - name: Verify every remote asset and report the draft URL
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MAC_RECEIPT: ${{ needs.mac.outputs.receipt }}
+          WINDOWS_RECEIPT: ${{ needs.windows.outputs.receipt }}
+          PRIVATE_DRAFT: ${{ needs.assemble.outputs.draft }}
+        with:
+          script: return await require('./scripts/stage-release.cjs')({github, context, core})
