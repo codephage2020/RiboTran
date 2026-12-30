@@ -1,6 +1,6 @@
 //! Classify the request addressed to the recipient before choosing an offline reply.
-use super::{REPLY_PRESETS, WEEKDAYS, schedule_context};
-use crate::local_ai::english_instructions;
+use super::{REPLY_PRESETS, schedule_context};
+use crate::local_ai::{english_instructions, english_message};
 use ribotran_core::terminology;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -29,29 +29,46 @@ pub(super) fn imperative(text: &str) -> bool {
     ) && matches!(words.next(), Some("him" | "her" | "them" | "it"))
 }
 
-/// A self-contained translation into a third language can accidentally
+/// Translating a self-contained reply with extra context can accidentally
 /// reproduce the incoming question as part of the reply. Keep context for
 /// explicit references to other people or objects.
 pub(super) fn needs_reference(text: &str) -> bool {
-    text.contains(['它', '他', '她', '这', '那', '其', '该'])
-        || text.contains("对方")
-        || text.to_ascii_lowercase().unicode_words().any(|word| {
-            matches!(
-                word,
-                "it" | "he"
-                    | "she"
-                    | "her"
-                    | "him"
-                    | "his"
-                    | "they"
-                    | "them"
-                    | "their"
-                    | "that"
-                    | "those"
-                    | "this"
-                    | "these"
-            )
-        })
+    if text.contains(['它', '他', '她', '这', '那', '其', '该']) || text.contains("对方") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut words = lower.unicode_word_indices().peekable();
+    while let Some((index, word)) = words.next() {
+        if word == "this"
+            && let Some(&(next, "morning" | "afternoon" | "evening" | "week" | "month")) =
+                words.peek()
+            && lower[index + word.len()..next]
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t'))
+        {
+            continue;
+        }
+        // Unicode word segmentation keeps pronouns and contractions together.
+        let pronoun = word.split(['\'', '’']).next().unwrap_or(word);
+        if matches!(
+            pronoun,
+            "it" | "he"
+                | "she"
+                | "her"
+                | "him"
+                | "his"
+                | "they"
+                | "them"
+                | "their"
+                | "that"
+                | "those"
+                | "this"
+                | "these"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A repeated weekday immediately following a handover points back to
@@ -76,16 +93,9 @@ pub(super) fn handover(text: &str) -> Option<String> {
 
 /// A proposed date supplied by the author takes priority over the sender's date.
 fn changed_weekday(incoming: &str, reply: &str) -> bool {
-    let source = incoming.to_ascii_lowercase();
-    source.unicode_words().any(|day| WEEKDAYS.contains(&day))
-        && ["周", "星期", "礼拜"].into_iter().any(|prefix| {
-            reply
-                .split(prefix)
-                .skip(1)
-                .filter_map(|s| s.chars().next())
-                .filter_map(|c| "一二三四五六日天".chars().position(|d| d == c))
-                .any(|day| !source.contains(WEEKDAYS[day.min(6)]))
-        })
+    // A full first-person answer can select just one of several shifts.
+    // Short comparisons such as "Sunday is better" still use context.
+    terminology::weekdays::Weekdays::chinese(reply).changes_offer(incoming, reply.contains('我'))
 }
 
 /// Two explicit subjects can redefine an earlier division of work. Only
@@ -168,8 +178,12 @@ pub(super) fn standalone(incoming: &str, intent: &str) -> Option<(String, String
     if changed_weekday(incoming, intent)
         || shared_assignment(incoming, intent)
         || explicit_attendance(intent)
+        || (intent.contains("明细")
+            && intent.contains(['税', '费', '价'])
+            && !needs_reference(intent))
     {
-        return Some((english_instructions(intent), intent.to_string()));
+        let (rules, text) = english_message(intent);
+        return Some((rules, text.into_owned()));
     }
     if clock_reference(intent) {
         let lower = incoming.to_ascii_lowercase();
@@ -376,11 +390,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_acceptance_keeps_only_the_shifts_chosen_by_the_author() {
+        let incoming = "Can you cover Thursday and Friday and lead training next Monday?";
+        for reply in ["周五我可以值班。", "我星期四和星期五都可以。"] {
+            assert_eq!(standalone(incoming, reply).unwrap().1, reply);
+        }
+        assert!(!changed_weekday(incoming, "周五更好。"));
+        assert!(!changed_weekday("On Friday?", "我周五可以。"));
+        assert!(!changed_weekday(incoming, "我每周一次。"));
+        assert!(changed_weekday("Thu or Fri?", "我礼拜五可以。"));
+    }
+
+    #[test]
     fn implicit_references_keep_context_and_dates_must_be_unambiguous() {
-        for text in ["Please send it.", "Is that okay?", "我会转告她。"] {
+        for text in [
+            "Please send it.",
+            "She’ll cover the front desk. Can Nia take over at 11?",
+            "They've agreed to take the morning shift.",
+            "Is that okay?",
+            "我会转告她。",
+            "What about this? Morning or afternoon?",
+        ] {
             assert!(needs_reference(text));
         }
         assert!(!needs_reference("Please send the files by noon."));
+        assert!(!needs_reference("I'll cover the front desk this morning."));
         assert_eq!(
             handover("下周二我值班。下周二之前请联系同事。").as_deref(),
             Some("下周二我值班。在那之前请联系同事。")

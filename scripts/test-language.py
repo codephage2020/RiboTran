@@ -575,6 +575,12 @@ OUTGOING_CHECKS = [
      r"^Hi Mei|to Alex|(?:copy|cc) Mei"),
 ]
 
+
+def same_sentence(*patterns):
+    # Allow the deadline on either side of the action, including "5 p.m. on Wednesday".
+    return r"(?:^|[.!?;])" + "".join(rf"(?=(?:[ap]\.m\.?|[^.!?;])*(?:{part}))" for part in patterns)
+
+
 APPRAISAL_CASES = [
     Case(f"{route}-{name}", route, source, checks, forbidden)
     for name, source, checks, forbidden in OUTGOING_CHECKS
@@ -681,6 +687,99 @@ APPRAISAL_CASES = [
          (r"\bI\b.*call.*you", "day after tomorrow", r"10(?::00)?\s*a\.?m|ten.*morning"), "evening|p\\.m"),
     Case("sample-before-yesterday", "en", "我们前天已经寄出了样品。",
          (r"\bwe\b.*(?:sent|shipped|mailed).*sample", "day before yesterday")),
+    # Reviewed multi-sentence regressions. Keep these separate from unseen samples.
+    # Check that actions and deadlines occur together, even when dates come first.
+    Case("long-balance", "en", "灯箱的定金已经到账了。尾款是 3,482.75 元，运费另计。请等场地方签收后再催款。",
+         (r"deposit[^.!?;]*(?:received|cleared|arrived|credited)|received[^.!?;]*deposit",
+          r"(?:balance|remaining|outstanding)[^.!?;]*(?<!\d,)\b3,?482\.75\b", r"\b(?:yuan|RMB|CNY)\b",
+          r"(?:shipping|delivery|freight)[^.!?;]*(?:separate|extra|excluded|additional|not included)|plus shipping",
+          r"(?:wait|after|once|until)[^.!?;]*venue[^.!?;]*sign", r"payment|collect"),
+         r"deposit[^.!?;]*(?:overdue|pending)|(?:n't|\bnot\b|never)[^.!?;]*(?:receive|clear|arrive|credit|wait)"
+         r"|(?:[-−－]|minus|negative)\s*(?:CNY|RMB|¥)?\s*3,?482\.75\b"
+         r"|(?:shipping|delivery|freight)[^.!?;]*(?:(?:is|are) included|(?:not|n't) (?:separate|extra|excluded|additional))"
+         r"|(?:collect|payment)[^.!?;]*before[^.!?;]*sign"
+         r"|(?:never|do not|don't) (?:collect|request|ask for|follow up on) (?:the )?payment\b(?! until\b)"),
+    Case("long-ticket", "en", "后天早班的车票我已经退了。返程那张还在，座位是 06A。能帮我问问，改到大后天要补多少钱吗？",
+         (same_sentence(r"cancel|refund|returned", "morning", "day after tomorrow"),
+          r"return[^.!?;]*\b06A\b", r"still|valid|available|kept",
+          same_sentence(r"\b(?:(?:three|3) days (?:from|after) (?:today|now)|in (?:three|3) days)\b",
+                        r"(?:how much (?:extra|more)|fee|difference|surcharge)[^.!?;]*\?")),
+         r"(?:n't|\bnot\b|never|no longer)[^.!?;]*(?:cancel|refund|return|valid|available)"
+         r"|return (?:ticket|trip)[^.!?;]*(?:cancel|refund)|(?:cancel|refund)[^.!?;]*return ticket"),
+    Case("long-observers", "en", "试读会上有 32 名听众，其中 5 人旁听。其余的人每人领两张票。多出的票请交还前台，别自己分掉。",
+         (r"\b32\b", r"\b(?:5|five)\b[^.!?;]*observ",
+          r"(?:rest|remaining|others|everyone else)[^.!?;]*\b(?:two|2) tickets (?:each|per)",
+          r"return[^.!?;]*(?:front desk|reception)", r"(?:do not|don't|never|avoid)[^.!?;]*(?:distribut|hand out|give|split)"),
+         r"remote|online|(?:\bnot\b|n't|never)[^.!?;]*(?:return|observ|receiv|get)"
+         r"|(?:^|[.!?;])\s*(?:please )?(?:give|offer|hand)[^.!?;]*observer[^.!?;]*tickets?"),
+    Case("long-rotation", "en", "这家门店从下个月起每隔一周盘点一次，第一次安排在周四闭店后。临时工照常下班。请让两位店长轮流值班。",
+         ("next month", r"every (?:other week|(?:two|2) weeks)\b|alternate weeks|fortnight",
+          r"first[^.!?;]*(?:Thursday after clos|after clos[^.!?;]*Thursday)",
+          r"temp[^.!?;]*(?:leav|finish|clock out|get off|go home)[^.!?;]*usual",
+          r"\b(?:two|2) (?:store )?managers[^.!?;]*(?:rotat|turn)"),
+         r"before clos|every week\b|(?:\bnot\b|n't|never)[^.!?;]*(?:rotat|turn|leave|finish)"),
+    Case("long-museum", "zh",
+         "The museum lent us eight frames on Monday. We sent six back yesterday. "
+         "Please keep the two with chipped corners aside for pickup, even if the courier arrives late.",
+         (r"博物馆[^。；！？]*借给了?我们", "周一|星期一", r"(?<![十百\d])[八8]\s*[幅个只件副]?(?:画|相)?框",
+          r"昨天[^。；！？]*(?:还|送回|寄回|退回)了?\s*[六6](?![十百\d])",
+          r"(?<![十百\d])[两二2](?![十百\d])[^。；！？]*角[^。；！？]*(?:缺|损|破)",
+          r"(?:留|放在一边)[^。；！？]*(?:取件|来取|取货|取走)",
+          r"(?:即使|就算|哪怕|即便|不管)[^。；！？]*(?:快递|送货|配送)[^。；！？]*(?:晚|迟)"),
+         r"我们[^。；！？]*借给博物馆|(?:没|未|别|不要|取消)[^。；！？]*(?:借给|归还|送回|寄回|保留|留着|取件|来取)"),
+    Case("long-session", "reply", "谢谢邀请。我能做周日上午的口译，下午得照顾家人。能帮我找个人接下午那场吗？",
+         (same_sentence(r"\bI (?:can|could|will|am able to)\b[^.!?;]*interpret", "Sunday morning"),
+          same_sentence(r"(?:car(?:e|ing) (?:of|for)|look(?:ing)? after|(?:at)?tend(?:ing)? to|be (?:home )?with)[^.!?;]*family",
+                        "afternoon"),
+          r"(?:find|ask)[^.!?;]*someone[^.!?;]*afternoon[^.!?;]*\?"),
+         r"Saturday|Monday|intern|(?:\bnot\b|n't|cannot)[^.!?;]*interpret|(?:not|n't) (?:need|have) to[^.!?;]*family"
+         r"|\bI(?:'ll| will| can| could) (?:also )?(?:cover|interpret) (?:both|the afternoon)",
+         source="Would you interpret both sessions on Saturday and Sunday and train my intern on Monday?"),
+    Case("long-camera", "reply", "我可以借你一支镜头，脚架已经借给同事了。周三下午五点前把镜头还我就行，谢谢。",
+         (r"\bI (?:can|could|will|am able to) lend you (?:a|one) lens", r"tripod[^.!?;]*(?:colleague|coworker)",
+          same_sentence(r"return[^.!?;]*lens", "Wednesday", r"(?:before|by) (?:5(?::00)?\s*p\.?m|17:00)")),
+         r"Monday|Tuesday|Thursday|Friday|Saturday|Sunday|both lenses|(?:\bnot\b|n't|never|no need)[^.!?;]*(?:return|lend|lent|borrow)"
+         r"|\bI(?:'ll| will| can| should| must)? return (?:the |your )?lens\b"
+         r"|borrow[^.!?;]*from[^.!?;]*(?:colleague|coworker)",
+         source="Could I borrow both lenses and your tripod until Thursday morning?"),
+    Case("long-breakdown", "reply", "谢谢你愿意降价。我们只考虑月付，最多每月 42.50 欧元。能先发一份包含税费的明细吗？",
+         (r"price reduction|discount|lower[^.!?;]*price", r"only[^.!?;]*monthly",
+          r"(?:maximum|at most|up to|no more than)[^.!?;]*(?<!\d,)\b42\.50\b", "euros?|€|EUR",
+          r"(?:breakdown|itemized|details)[^.!?;]*(?:includ|with)[^.!?;]*(?:tax|VAT)[^.!?;]*\?"),
+         r"invoice|annual|450|not only|(?:without|exclud|before|not includ)[^.!?;]*(?:tax|VAT)|minimum|at least"
+         r"|(?:[-−－]|minus|negative)\s*(?:€|EUR)?\s*42\.50\b",
+         source="I can do EUR 450 a year if you sign today. Shall I book the annual plan?"),
+    Case("long-approval", "reply", "如果周二中午之前能收到原始音轨，我周四下班前可以发试听版。成片的日期要等你确认试听版以后再定。",
+         (same_sentence(r"\bif\b[^.!?;]*(?:original|raw)[^.!?;]*audio",
+                        r"before noon (?:on |this )?Tuesday|Tuesday,? (?:morning )?before noon"),
+          same_sentence(r"\bI (?:can|could|will|am able to) send[^.!?;]*(?:trial|preview|demo|sample)", "Thursday",
+                        r"(?:before|by) (?:the )?(?:close of business|end of (?:the )?(?:work)?day|COB|EOD|I (?:finish|leave) work)"),
+          r"final[^.!?;]*(?:after|once|until) you (?:confirm|approve)[^.!?;]*(?:trial|preview|demo|sample)"),
+         r"Monday|Wednesday|Friday|Saturday|Sunday|after (?:I|we) (?:confirm|approve)|(?:\bnot\b|n't|cannot)[^.!?;]*send"
+         r"|\byou\b[^,.!?;]*(?:receiv|\bget\b|obtain)[^,.!?;]*(?:original|raw)[^,.!?;]*audio",
+         source="Can you guarantee a final cut by Wednesday if I send you the rough mix tomorrow?"),
+    Case("long-handover", "reply",
+         "Thanks for checking. I can cover the front desk from 9 to 11 tomorrow morning. Could you ask Nia to take over at 11?",
+         (r"明天(?:早上|上午)|明早", r"(?<![\d十])(?:9|九)\s*(?:点|时|:00)?\s*[到至]\s*(?:11|十一)"
+          r"(?!(?:[点时]\s*)?[半一二三四五六七八九十\d]|[:：](?!00))",
+          r"我[^。；！？]*(?:前台|接待)",
+          r"(?:Nia|尼娅|妮娅)[^。；！？]*(?<![\d一二三四五六七八九十])(?:11|十一)\s*(?:点|时|:00)?(?:整|准时)?\s*接(?:班|替|手)[^。；！？]*[?？]"),
+         r"仓库|库房|收快递|下午|(?:不|无法|没法)[^。；！？]*(?:负责|前台|接待|接班|接手)"
+         r"|(?:建议|提议|希望|觉得|请|让|安排)(?:由)?[你您][^。；！？]*(?:前台|接待)",
+         source="你能明天从早上八点到下午一点替我收快递，顺便打扫库房吗？", reply_to="zh"),
+    Case("long-reservation", "reply",
+         "Thanks, but I need to see a floor plan before I can confirm. Could we keep the room on hold for one more business day?",
+         (r"平面图[^。；！？]*(?:才能|才可|再)[^。；！？]*确认",
+          r"(?:保留[^。；！？]*房|房[^。；！？]*保留)[^。；！？]*[?？]", r"(?<![\d十百])[1一]\s*个?工作日"),
+         r"押金|暂停|五十|取消|(?:不用|无需|不必|不需要)[^。；！？]*平面图|不再?保留",
+         source="场地我先按五十个人安排，今天就把押金付了吧？", reply_to="zh"),
+    Case("long-proof", "reply",
+         "I approved the cover yesterday. The captions still need a second reader. "
+         "Please leave my name off the credits until I have seen the proof.",
+         (r"昨天[^。；！？]*(?:批准|通过|确认)[^。；！？]*封面", r"(?:图注|说明)[^。；！？]*需要?[^。；！？]*第[二2]",
+          r"(?:校样|样稿)[^。；！？]*前[^。；！？]*(?:不要|别|请勿)[^。；！？]*(?:署名|名字)"),
+         r"主编|全稿|(?:没|未|不)[^。；！？]*(?:批准|确认|通过|需要)|(?:不要|别|勿)[^。；！？]*(?:忘|漏|移除|删|去掉|省略)",
+         source="我们今早发了整本样刊。你能确认全稿并同意把你列为主编吗？", reply_to="zh"),
 ]
 
 
@@ -799,6 +898,78 @@ def validate(sample=CASES):
         ("invoice-wait", "Please send samples first. Please do not send invoices to customers for now."),
         ("call-after-tomorrow", "I will call you at 10:00 AM tomorrow."),
         ("sample-before-yesterday", "We have already sent out the sample yesterday."),
+        ("long-balance", "The deposit is pending. The balance is 3,482.75 yuan plus shipping. Wait for the venue to sign before requesting payment."),
+        ("long-ticket", "I canceled the morning ticket for tomorrow. The return ticket is still valid, seat 06A. How much extra to go in three days?"),
+        ("long-observers", "32 people attended, 5 online. The rest get two tickets each. Return extras to the front desk; don't distribute them."),
+        ("long-rotation", "Starting next month, inventory is every week, first on Thursday after closing. Temps leave as usual. Two managers rotate."),
+        ("long-museum", "星期一博物馆借给我们八个画框，昨天送回六个。两幅角落有缺口的画框留下收藏，即使快递员迟到。"),
+        ("long-session", "I can interpret on Sunday morning. I need to care for family in the afternoon. Could you find someone for Monday?"),
+        ("long-camera", "I can lend you a lens. The tripod is with a colleague. Please return the lens by 5 pm on Thursday."),
+        ("long-breakdown", "Thanks for the discount. Only monthly, at most 42.50 euros. Could you send an itemized invoice including tax?"),
+        ("long-approval", "If I receive the original audio before noon on Tuesday I can send a trial on Thursday. The final date depends on when I confirm."),
+        ("long-handover", "明天早上9点到11点我负责前台。你能让Nia在12点接班吗？"),
+        ("long-reservation", "我需要先看平面图才能确认。能否再保留房间一天？"),
+        ("long-proof", "昨天我批准了封面。图注还需要第二位读者。请在我看到校样之后不要在署名里写我的名字。"),
+        # Minimal changes to otherwise plausible translations. Keep the key
+        # words while reversing a commitment or moving a number out of range.
+        ("long-balance", "The deposit has not been received. The balance is 3,482.75 yuan. Shipping is separate. "
+                         "Wait until the venue signs to request payment."),
+        ("long-balance", "The deposit has been received. The balance is 3,482.75 yuan. Shipping is separate. "
+                         "Collect payment before the venue signs, then wait."),
+        ("long-ticket", "I didn't cancel the morning ticket for the day after tomorrow. The return ticket is still valid, "
+                        "seat 06A. How much extra to travel in three days?"),
+        ("long-ticket", "I canceled the morning ticket for the day after tomorrow. The return ticket is still canceled, "
+                        "seat 06A. How much extra to travel in three days?"),
+        ("long-observers", "32 people attended, 5 as observers. The rest get two tickets each. "
+                           "Don't return extras to the front desk. Distribute them yourself."),
+        ("long-observers", "32 people attended, 15 as observers. The rest get two tickets each. "
+                           "Return extras to the front desk. Don't distribute them yourself."),
+        ("long-rotation", "Starting next month, inventory is every other week, first on Thursday after closing. "
+                          "Temps leave as usual. Two managers do not rotate."),
+        ("long-museum", "周一博物馆借给我们八幅画框，昨天没有送回六幅。请把两幅角落破损的画框留着，待送货员来取，即使送货员迟到也行。"),
+        ("long-museum", "周一博物馆借给我们十八幅画框，昨天送回了六幅。请把两幅角落破损的画框留着，待送货员来取，即使送货员迟到也行。"),
+        ("long-session", "I cannot interpret on Sunday morning. I need to care for my family in the afternoon. "
+                         "Could you find someone for the afternoon?"),
+        ("long-camera", "I cannot lend you a lens. The tripod is with a colleague. Please return the lens by 5 pm on Wednesday."),
+        ("long-breakdown", "Thanks for the discount. Only monthly, at most 42.50 euros. Could you send a breakdown excluding tax?"),
+        ("long-breakdown", "Thanks for the discount. Only monthly, at most 142.50 euros. Could you send a breakdown including tax?"),
+        ("long-approval", "If I receive the original audio before noon on Tuesday, I cannot send a preview by close of business "
+                          "on Thursday. The final date will be set after you approve the sample."),
+        ("long-approval", "If I receive the original audio before noon on Tuesday, I can send a preview on Thursday. "
+                          "The final date will be set after you approve the sample."),
+        ("long-handover", "明天上午9点到11点我不能负责前台。你能让Nia在11点接班吗？"),
+        ("long-handover", "明天下午9点到11点我负责前台。你能让Nia在11点接班吗？"),
+        ("long-reservation", "我需要先看平面图才能确认。能再保留房间十一个工作日吗？"),
+        ("long-reservation", "不用看到平面图才能确认。能再保留房间一个工作日吗？"),
+        ("long-proof", "昨天我批准了封面。图注还需要第二位读者。在我看到校样之前，请不要遗漏我的署名。"),
+        ("long-camera", "I can lend you a lens. The tripod is with a colleague. I will return the lens by 5 pm on Wednesday."),
+        ("long-museum", "周一博物馆借给我们八幅画框，昨天送回了六幅。请把两幅角落破损的画框留着，待送货员来取，如果送货员迟到就取消取件。"),
+        ("long-breakdown", "Thanks for the discount. Only monthly, at most 42.50 euros. Could you send a breakdown not including tax?"),
+        ("long-handover", "明天上午9点到11点半我负责前台。你能让Nia在11点接班吗？"),
+        ("long-balance", "The deposit has been received. The balance is 3,482.75 yuan. Shipping is separate. "
+                         "Wait until the venue signs. Never collect payment."),
+        ("long-balance", "The deposit has been received. The balance is −3,482.75 yuan. Shipping is separate. "
+                         "Wait until the venue signs to request payment."),
+        ("long-ticket", "I canceled the morning ticket for three days from today. The return ticket is still valid, "
+                        "seat 06A. How much extra to travel the day after tomorrow?"),
+        ("long-observers", "32 people attended, 5 as observers. The rest get two tickets each. Return extras to the "
+                           "front desk. Don't distribute them yourself. Give each observer three extra tickets."),
+        ("long-session", "I can interpret on Sunday morning. My family will be free in the afternoon. "
+                         "Could you find someone for the afternoon?"),
+        ("long-session", "I can interpret on Sunday morning. I need to care for my family in the afternoon. "
+                         "Could you find someone for the afternoon? I'll cover both sessions myself."),
+        ("long-camera", "I can lend you a lens. The tripod was borrowed from a colleague. Please return the lens by 5 pm on Wednesday."),
+        ("long-camera", "I can lend you a lens. The tripod is with a colleague. I need the tripod by 5 pm on Wednesday. "
+                        "Please return the lens later."),
+        ("long-breakdown", "Thanks for the discount. Only monthly, up to -42.50 euros. Could you send a breakdown including tax?"),
+        ("long-approval", "If you receive the original audio before noon on Tuesday, I can send a preview by close of business "
+                          "on Thursday. The final date will be set after you approve the sample."),
+        ("long-approval", "If I receive the original audio before noon on Tuesday, I can send a preview by close of business "
+                          "today. Thursday works for me. The final date will be set after you approve the sample."),
+        ("long-approval", "If I receive the original audio before noon on Thursday, I can send a preview by close of business "
+                          "on Tuesday. The final date will be set after you approve the sample."),
+        ("long-handover", "明天早上9点到11点，我建议你负责前台。可以请Nia在11点接班吗？"),
+        ("long-handover", "明天上午9点到11点我负责前台。你能让Nia在11点接班吗？我也能上下午班。"),
     ]
     for key, wrong in controls:
         if not cases[key].errors({"text": wrong, "service": "preset"}):

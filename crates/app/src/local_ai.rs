@@ -14,7 +14,7 @@ use ribotran_core::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod messages;
-pub(crate) use messages::english_message;
+pub(crate) use messages::{english_message, standalone_chinese_reply};
 
 #[derive(PartialEq, Eq)]
 pub enum Mode {
@@ -159,7 +159,7 @@ pub(crate) fn english_draft(
     cancel: &AtomicBool,
     mut preview: impl FnMut(String) + Send + 'static,
 ) -> Result<String, String> {
-    let days = terminology::weekdays::Weekdays::chinese(author);
+    let days = terminology::Dates::chinese(author);
     if days.is_empty() {
         return generate(Mode::Draft, instructions, prompt, cancel, preview);
     }
@@ -173,7 +173,7 @@ pub(crate) fn english_draft(
 }
 
 fn check_proposal(
-    days: &terminology::weekdays::Weekdays,
+    days: &terminology::Dates,
     cancel: &AtomicBool,
     text: String,
     retry: impl FnOnce() -> Result<String, String>,
@@ -251,6 +251,21 @@ pub(crate) fn english_instructions(source: &str) -> String {
     let mut rules = "Translate the entire message into natural English. Keep each clause in order, including who does what, which item, negations, conditions, dates, numbers and times. Keep statements as statements and questions as questions. Use only information from the source. Return just the translation.".to_owned();
     // A change of subject between clauses is easily lost in short work messages.
     // Limit the extra hint to explicit singular subjects, not possessives or objects.
+    let short = source
+        .split(['。', '！', '？', '\n'])
+        .filter(|s| !s.trim().is_empty())
+        .nth(2)
+        .is_none();
+    if short {
+        append_subject_hint(&mut rules, source);
+    }
+    if source.contains("先别") || source.contains("先不要") {
+        rules.push_str(" Use natural English for temporary prohibitions, keeping the meaning of 先别 as not yet.");
+    }
+    rules
+}
+
+fn append_subject_hint(rules: &mut String, source: &str) {
     let mut first = None;
     for clause in source.split(['，', '。', '；', '！', '？', ',', ';', '\n']) {
         let mut chars = clause.trim_start().chars();
@@ -278,10 +293,6 @@ pub(crate) fn english_instructions(source: &str) -> String {
             _ => {}
         }
     }
-    if source.contains("先别") || source.contains("先不要") {
-        rules.push_str(" Use natural English for temporary prohibitions, keeping the meaning of 先别 as not yet.");
-    }
-    rules
 }
 
 /// In a standalone "can't … yet" clause, make the time limitation explicit.
@@ -644,6 +655,27 @@ pub fn translate(
     cancel: &AtomicBool,
     mut preview: impl FnMut(String) + Send + 'static,
 ) -> Result<String, String> {
+    if policy == DEFAULT_TRANSLATION_PROMPT
+        && Lang::from_name(target) == Some(Lang::ZhCn)
+        && source.contains('\n')
+        && let Some((header, body, footer)) = messages::signed_mail(source)
+    {
+        let prefix = header.clone();
+        let translated = translate_content(body, target, policy, cancel, move |part| {
+            preview(format!("{prefix}{part}"));
+        })?;
+        return Ok(format!("{header}{translated}{footer}"));
+    }
+    translate_content(source, target, policy, cancel, preview)
+}
+
+fn translate_content(
+    source: &str,
+    target: &str,
+    policy: &str,
+    cancel: &AtomicBool,
+    mut preview: impl FnMut(String) + Send + 'static,
+) -> Result<String, String> {
     let default = policy == DEFAULT_TRANSLATION_PROMPT;
     if default && terminology::is_literal(source) {
         return Ok(source.to_owned());
@@ -830,7 +862,7 @@ mod tests {
     #[test]
     fn weekday_conflicts_retry_once_and_fail_closed() {
         let cancel = AtomicBool::new(false);
-        let days = terminology::weekdays::Weekdays::chinese("我这周不在。下星期一下午可以。");
+        let days = terminology::Dates::chinese("我这周不在。下星期一下午可以。");
         let proposal = "Next Monday afternoon works.";
         let wrong = "Next Tuesday afternoon works.";
         assert_eq!(

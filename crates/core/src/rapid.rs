@@ -1,9 +1,11 @@
 //! Offline recognition with the PP-OCRv6 Tiny files listed in NOTICE.
 //! The same verified bytes ship in the CLI and both desktop applications.
 
+mod ascii;
 mod cells;
 mod prefix;
 mod retry;
+mod shortcuts;
 mod strips;
 
 use std::sync::atomic::AtomicBool;
@@ -183,17 +185,18 @@ pub(crate) fn recognize_with_cancel(
     image: &[u8],
     cancel: &AtomicBool,
 ) -> Result<String, ServiceError> {
-    let result = with_engine(cancel, |engine| {
+    let text = with_engine(cancel, |engine| {
         let pixels = pixels(image, cancel)?;
         check_active(cancel)?;
         let mut result = strips::detect(engine, &pixels, cancel)?;
         retry::refine(engine, &pixels, &mut result, cancel);
         prefix::refine(&pixels, &mut result, cancel);
+        ascii::refine(engine, &pixels, &mut result, cancel);
+        shortcuts::refine(engine, &pixels, &mut result, cancel);
         check_active(cancel)?;
-        Ok::<_, ServiceError>(result)
+        // Render before unlocking so a queued request cannot overlap this raster.
+        Ok::<_, ServiceError>(render_result(result, &pixels))
     })??;
-    check_active(cancel)?;
-    let text = render_result(result);
     check_active(cancel)?;
     if text.is_empty() {
         return Err(ServiceError::Decode(
@@ -203,7 +206,7 @@ pub(crate) fn recognize_with_cancel(
     Ok(text)
 }
 
-fn render_result(result: rusto::DetectTextResult) -> String {
+fn render_result(result: rusto::DetectTextResult, pixels: &RgbImage) -> String {
     match result {
         rusto::DetectTextResult::Structured(items) => {
             // RustO returns line segments in row order. Keep their original pixel
@@ -221,7 +224,7 @@ fn render_result(result: rusto::DetectTextResult) -> String {
                     }
                 })
                 .collect();
-            ribotran_ocr_layout::render(regions)
+            ribotran_ocr_layout::render_rgb(regions, pixels.width(), pixels.as_raw())
         }
         rusto::DetectTextResult::Spatial(text) => text.trim().to_owned(),
     }
@@ -252,7 +255,10 @@ mod tests {
             items.push(segment(152.0, top, 115.0, &format!("Right column {row}")));
         }
         assert_eq!(
-            render_result(rusto::DetectTextResult::Structured(items)),
+            render_result(
+                rusto::DetectTextResult::Structured(items),
+                &RgbImage::default()
+            ),
             "Left column 0\nLeft column 1\nLeft column 2\nLeft column 3\n\
              Right column 0\nRight column 1\nRight column 2\nRight column 3"
         );
@@ -279,7 +285,10 @@ mod tests {
             }
         }
         assert_eq!(
-            render_result(rusto::DetectTextResult::Structured(items)),
+            render_result(
+                rusto::DetectTextResult::Structured(items),
+                &RgbImage::default()
+            ),
             "编号\tDescription\t金额\nBK-137\tOak  bookends\t$13.46\nLT-852\tReading light\t$128.00"
         );
     }
@@ -292,11 +301,17 @@ mod tests {
             segment(5.0, 8.0, 20.0, "  "),
         ];
         assert_eq!(
-            render_result(rusto::DetectTextResult::Structured(items)),
+            render_result(
+                rusto::DetectTextResult::Structured(items),
+                &RgbImage::default()
+            ),
             "first\nsecond"
         );
         assert_eq!(
-            render_result(rusto::DetectTextResult::Spatial("  X\tY\nA\tB\n".into())),
+            render_result(
+                rusto::DetectTextResult::Spatial("  X\tY\nA\tB\n".into()),
+                &RgbImage::default()
+            ),
             "X\tY\nA\tB"
         );
     }

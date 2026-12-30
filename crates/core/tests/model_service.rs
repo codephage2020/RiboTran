@@ -661,6 +661,43 @@ mod local_models {
     }
 
     #[test]
+    fn retry_only_the_conflicting_relative_dates_with_the_original_text() {
+        let wrong = br#"{"message":{"content":"Tomorrow, then in three days."},"done":true}"#;
+        let right =
+            br#"{"message":{"content":"In two days, then three days from now."},"done":true}"#;
+        for (second, ok) in [(right.as_slice(), true), (wrong.as_slice(), false)] {
+            let runtime = Runtime::new(vec![
+                ("get /api/tags ", QWEN.as_bytes()),
+                ("post /api/chat ", wrong),
+                ("post /api/chat ", second),
+            ]);
+            let (def, entry) = runtime.service(ServiceKind::Translate, "qwen3");
+            let source = "后天，然后是大后天。";
+            let result =
+                translate::translate(def, &entry, &NoSecrets, source, Lang::ZhCn, Lang::En);
+            if ok {
+                assert_eq!(
+                    result.unwrap().text,
+                    "In two days, then three days from now."
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("相对日期"));
+            }
+            let requests = runtime.worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["model"], requests[1]["model"]);
+            let retry = &requests[1]["messages"];
+            assert!(
+                retry[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("day after tomorrow, three days from today")
+            );
+            assert_eq!(retry[1]["content"], source);
+        }
+    }
+
+    #[test]
     fn local_translation_preserves_time_context_and_separates_examples_from_input() {
         for (from, to, source, clue) in [
             (
@@ -673,9 +710,15 @@ mod local_models {
             (Lang::En, Lang::ZhCn, "See you soon.", "告别语"),
             (Lang::En, Lang::ZhCn, "See you later this week.", "本周"),
         ] {
+            let answer = if to == Lang::En {
+                br#"{"message":{"content":"I'll be back the day after tomorrow."},"done":true}"#
+                    .as_slice()
+            } else {
+                ANSWER.as_bytes()
+            };
             let runtime = Runtime::new(vec![
                 ("get /api/tags ", br#"{"models":[{"model":"qwen3:0.6b"}]}"#),
-                ("post /api/chat ", ANSWER.as_bytes()),
+                ("post /api/chat ", answer),
             ]);
             let (def, entry) = runtime.service(ServiceKind::Translate, "qwen3-small");
             translate::translate(def, &entry, &NoSecrets, source, from, to).unwrap();

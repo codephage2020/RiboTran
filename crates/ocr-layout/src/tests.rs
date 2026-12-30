@@ -101,6 +101,58 @@ fn parallel_and_staggered_paragraphs_read_down_each_column() {
 }
 
 #[test]
+fn small_table_text_does_not_interleave_a_larger_heading_and_two_columns() {
+    let (mut page, body) = columns(65., 2., 19.);
+    let mut title = region(0., 21., 145., "Schedule");
+    title.bottom += 9.;
+    page.extend([
+        region(0., 0., 78., "Announcement"),
+        title,
+        region(220., 4., 68., "Section"),
+        region(220., 20., 65., "Version"),
+    ]);
+    let mut expected = format!("Announcement\nSchedule\nSection\nVersion\n{body}");
+    for i in 0..7 {
+        let fields = [format!("AB-{i}"), format!("{i}0"), format!("{i}.25")];
+        expected.push('\n');
+        expected.push_str(&fields.join("\t"));
+        for (j, text) in fields.into_iter().enumerate() {
+            let mut cell = region(j as f64 * 80., 192. + i as f64 * 12., 48., text);
+            cell.bottom = cell.top + 6.;
+            page.push(cell);
+        }
+    }
+    check(page, &expected);
+}
+
+#[test]
+fn notes_on_offset_baselines_follow_the_whole_article() {
+    let mut page = Vec::new();
+    for i in 0..16 {
+        page.push(region(
+            0.,
+            13. * i as f64,
+            155.,
+            format!("A passage in the article {i}"),
+        ));
+    }
+    for i in 0..10 {
+        page.push(region(
+            210.,
+            4. + 20.3 * i as f64,
+            55.,
+            format!("Side note {i}"),
+        ));
+    }
+    let expected = page
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    check(page, &expected);
+}
+
+#[test]
 fn spanning_titles_restart_column_order_and_footer_stays_last() {
     let (mut page, first) = columns(17., 1., 14.);
     let (bottom, second) = columns(103., 4., 14.);
@@ -310,6 +362,8 @@ fn sparse_long_lines_keep_their_row_order() {
         .map(|i| format!("Left paragraph {i}\n右栏含多种文字的完整段落 {i}"))
         .collect::<Vec<_>>();
     check(boxes, &lines.join("\n"));
+    let (staggered, _) = columns(0., 4., 24.);
+    check(staggered, &lines.join("\n"));
 }
 
 #[test]
@@ -868,5 +922,45 @@ fn sparse_drifting_or_broken_pairs_do_not_start_a_table() {
             .collect::<Vec<_>>()
             .join("\n");
         check(page, &expected);
+    }
+}
+
+#[test]
+fn visible_grid_preserves_wrapped_descriptions_and_numbers() {
+    let rows = vec![
+        region(14., 15., 38., "项目"),
+        region(110., 15., 51., "说明"),
+        region(14., 35., 58., "纸笔"),
+        region(110., 35., 103., "税后合计 42.70"),
+        region(110., 47., 30., "元。"),
+        region(14., 67., 60., "Camera"),
+        region(110., 67., 90., "Lens check"),
+        region(110., 79., 42., "only"),
+        region(14., 99., 29., "D2"),
+        region(110., 99., 52., "Ready"),
+    ];
+    let plain = render(rows.clone());
+    assert!(!plain.contains('\t'));
+    for bg in [0u8, 255] {
+        let mut rgb = vec![bg; 240 * 130 * 3];
+        for y in [10, 30, 62, 94, 114] {
+            rgb[720 * y..720 * (y + 1)].fill(255 - bg);
+        }
+        // Horizontal stripes in a list provide no evidence for a column divider.
+        assert_eq!(render_rgb(rows.clone(), 240, &rgb), plain);
+        for row in rgb.as_chunks_mut::<720>().0 {
+            row[300..303].fill(255 - bg);
+        }
+        assert_eq!(
+            render_rgb(rows.clone(), 240, &rgb),
+            "项目\t说明\n纸笔\t税后合计 42.70元。\nCamera\tLens check only\nD2\tReady"
+        );
+        assert_eq!(render_rgb(rows.clone(), 240, &rgb[..720 * 110]), plain);
+        let mut missing = rows.clone();
+        missing[3].text.clear();
+        assert_eq!(render_rgb(missing.clone(), 240, &rgb), render(missing));
+        let mut amount = rows.clone();
+        amount[4].text = "-84.60".to_string();
+        assert_eq!(render_rgb(amount.clone(), 240, &rgb), render(amount));
     }
 }

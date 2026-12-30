@@ -3,9 +3,11 @@
 
 mod columns;
 mod pixels;
+mod ruled;
 pub use pixels::flatten_alpha;
 
 const BLOCK_GAP: f64 = 3.4;
+const BASELINE_TOLERANCE: f64 = 0.45;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region {
@@ -46,14 +48,20 @@ impl Row<'_> {
         // even when both contain text across the full width of the page.
         let first = self.cells[0];
         let overlap = first.right.min(r.right) - first.left.max(r.left);
-        r.y() - self.y <= 0.45 * r.height().min(first.height())
+        r.y() - self.y <= BASELINE_TOLERANCE * r.height().min(first.height())
             && overlap <= 0.5 * r.width().min(first.width())
     }
 }
 
 /// Render boxes in top-left pixel coordinates. Keep each recognized line
 /// intact. Repeated table rows use tabs so they can be pasted into a sheet.
-pub fn render(mut regions: Vec<Region>) -> String {
+pub fn render(regions: Vec<Region>) -> String {
+    render_rgb(regions, 0, &[])
+}
+
+/// Use horizontal and vertical rules in a tightly packed RGB8 raster to
+/// distinguish two-column tables from independent labels and paragraphs.
+pub fn render_rgb(mut regions: Vec<Region>, width: u32, rgb: &[u8]) -> String {
     regions.retain(|r| !r.text.trim().is_empty());
     if regions.iter().any(|r| {
         !r.width().is_finite() || !r.height().is_finite() || r.width() <= 0. || r.height() <= 0.
@@ -92,7 +100,11 @@ pub fn render(mut regions: Vec<Region>) -> String {
     }
 
     let mut out = Output::default();
-    columns::render(&rows, h, &mut out);
+    if width > 0 && rgb.len().is_multiple_of(3) && (rgb.len() / 3).is_multiple_of(width as usize) {
+        ruled::render(&rows, h, width as usize, rgb.as_chunks::<3>().0, &mut out);
+    } else {
+        columns::render(&rows, h, &mut out);
+    }
     out.0
 }
 
@@ -475,8 +487,9 @@ fn paragraphs(rows: &[Row], x: f64, h: f64, with_notes: bool) -> bool {
             }
             present[s] = true;
             count[s] += 1;
-            first[s] = first[s].min(row.y);
-            last[s] = last[s].max(row.y);
+            // Each column can sit slightly above or below the shared baseline.
+            first[s] = first[s].min(r.y());
+            last[s] = last[s].max(r.y());
             width[s] = width[s].max(r.width());
             if r.width() >= 7. * r.height() && r.text.chars().take(10).count() >= 10 {
                 long[s] += 1;
@@ -500,7 +513,8 @@ fn paragraphs(rows: &[Row], x: f64, h: f64, with_notes: bool) -> bool {
                 count[s] >= 6
                     && count[s] >= paired + 2
                     && text[s] * 2 >= count[s]
-                    && span[s] <= 2. * h * (count[s] - 1) as f64
+                    // Allow baseline jitter once across the whole passage.
+                    && span[s] <= h * (2. * (count[s] - 1) as f64 + BASELINE_TOLERANCE)
             });
     }
     (0..2).all(|s| {
@@ -553,8 +567,11 @@ fn masthead<'a>(rows: &[Row<'a>], h: f64) -> Option<[&'a Region; 4]> {
     boxes.sort_by(|a, b| a.left.total_cmp(&b.left));
     for pair in boxes.as_chunks_mut::<2>().0 {
         pair.sort_by(|a, b| a.y().total_cmp(&b.y()));
+        // A tall title moves the centers apart even with a normal gap.
+        let extra =
+            (pair[0].height().midpoint(pair[1].height()) - h).clamp(0., BASELINE_TOLERANCE * h);
         if distance(pair[0], pair[1]) > h
-            || !(0.8 * h..=2.5 * h).contains(&(pair[1].y() - pair[0].y()))
+            || !(0.8 * h..=2.5 * h + extra).contains(&(pair[1].y() - pair[0].y()))
         {
             return None;
         }
@@ -567,7 +584,22 @@ fn masthead<'a>(rows: &[Row<'a>], h: f64) -> Option<[&'a Region; 4]> {
 }
 
 fn block(rows: &[Row], h: f64, out: &mut Output) {
-    if let Some(heading) = masthead(rows, h) {
+    // A dense table can make the page-wide median too small for adjacent
+    // prose. Estimate line spacing here with a single vote per baseline.
+    if rows.len() < 2 {
+        out.lines(rows, |_| true);
+        return;
+    }
+    let mut heights: Vec<_> = rows
+        .iter()
+        .map(|row| row.cells.iter().map(|r| r.height()).fold(0., f64::max))
+        .collect();
+    // The lower median avoids using a single large title as the line height.
+    let median = heights
+        .select_nth_unstable_by((rows.len() - 1) / 2, f64::total_cmp)
+        .1;
+    let line_height = h.max(*median);
+    if let Some(heading) = masthead(rows, line_height) {
         for cell in heading {
             out.line(cell);
         }
@@ -578,12 +610,12 @@ fn block(rows: &[Row], h: f64, out: &mut Output) {
         for &x in &gaps {
             if rows
                 .split(|row| spans(row, x))
-                .any(|part| prose(part, x, h).is_some())
+                .any(|part| prose(part, x, line_height).is_some())
             {
                 for section in rows.split_inclusive(|row| spans(row, x)) {
                     let end = section.len() - usize::from(spans(&section[section.len() - 1], x));
                     let (part, spanning) = section.split_at(end);
-                    if let Some(body) = prose(part, x, h) {
+                    if let Some(body) = prose(part, x, line_height) {
                         out.lines(&part[..body.start], |_| true);
                         out.lines(&part[body.clone()], |r| r.right <= x);
                         out.lines(&part[body.clone()], |r| r.left >= x);

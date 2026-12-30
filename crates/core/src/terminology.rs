@@ -1,5 +1,7 @@
 //! Preserve meaning when a short segment has lost its surrounding context.
+mod dates;
 pub mod weekdays;
+pub use dates::Dates;
 
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};

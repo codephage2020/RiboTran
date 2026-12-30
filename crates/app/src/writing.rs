@@ -92,6 +92,7 @@ impl Task {
             match self {
                 Self::Formal => return "Polish this message in courteous professional English with the smallest possible changes. Keep all nouns, verbs, pronouns, participants, numbers, timing and conditions as given. Return only the edited text.".into(),
                 Self::Brief => return "Remove all filler and shorten this draft in English. Preserve all facts, names, nouns, conditions, concrete details, numbers, people and roles. Keep the original perspective and question form. Return only your revision.".into(),
+                Self::Casual => return "Rewrite this draft in everyday English. Simplify formal language with contractions. Keep the speaker, people and their roles, verbs, quantities, times and conditions. Keep questions as questions. Return only the revised text.".into(),
                 _ => {}
             }
         }
@@ -520,6 +521,14 @@ impl Query {
             return;
         }
         let lang = language::Lang::from_name(&self.target);
+        if service == WritingService::System
+            && lang == Some(language::Lang::ZhCn)
+            && !replies::needs_reference(&self.prompt)
+            && let Some(rules) = local_ai::standalone_chinese_reply(&self.prompt)
+        {
+            self.instructions = rules;
+            return;
+        }
         let target = if lang == Some(language::Lang::En) {
             if let Some((rules, message)) = replies::standalone(&self.incoming, &self.prompt) {
                 self.instructions = rules;
@@ -575,6 +584,18 @@ impl Query {
         mut preview: impl FnMut(String) + Send + 'static,
     ) -> Result<String, String> {
         self.prepare_reply(service);
+        // Casual rewrites can weaken a responsibility into passive attendance.
+        if service == WritingService::System
+            && self.task == Task::Casual
+            && language::Lang::from_name(&self.target) == Some(language::Lang::En)
+            && self
+                .prompt
+                .unicode_words()
+                .any(|word| word.eq_ignore_ascii_case("supervise"))
+        {
+            self.instructions
+                .push_str(" Retain the verb supervise for oversight duties.");
+        }
         let Self {
             task,
             instructions,
@@ -691,7 +712,7 @@ impl Query {
             return Err("改写结果与当前版本相同，请调整要求后重试。".into());
         }
         if english_reply {
-            if !terminology::weekdays::Weekdays::chinese(&instruction).matches(text) {
+            if !terminology::Dates::chinese(&instruction).matches(text) {
                 return Err(terminology::weekdays::CONFLICT.into());
             }
             return Ok(terminology::keep_time_ambiguity(&instruction, text).into_owned());
@@ -875,6 +896,35 @@ mod tests {
 
     fn reply(source: &str, intent: &str) -> Query {
         Query::new(Task::Reply, "English", source, "", "", intent, true)
+    }
+
+    #[test]
+    fn a_reference_in_a_work_reply_retains_the_local_context() {
+        for (intent, needs_context) in [
+            (
+                "I can cover the desk this morning. Can Pat take over at 2?",
+                false,
+            ),
+            (
+                "I can cover the desk this morning. Can she take over at 2?",
+                true,
+            ),
+            ("I can cover this desk. Could Pat take over at 2?", true),
+        ] {
+            let mut query = Query::new(
+                Task::Reply,
+                "简体中文",
+                "Can Jo help?",
+                "",
+                "",
+                intent,
+                true,
+            );
+            query.prepare_reply(WritingService::System);
+            assert_eq!(query.prompt.contains("Can Jo help?"), needs_context);
+            assert!(query.prompt.ends_with(intent));
+            assert!(!query.instructions.contains("Can Jo help?"));
+        }
     }
 
     #[test]

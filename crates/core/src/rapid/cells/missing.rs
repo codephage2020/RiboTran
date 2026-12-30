@@ -78,12 +78,23 @@ fn suspected(rows: &[(usize, &[TextResult])], i: usize) -> Option<(f32, f32, f32
 
 // Require a clear border around the ink. A horizontal rule, isolated mark or a
 // blank row between two marks should not trigger a recognition attempt.
-fn ink(pixels: &RgbImage, (x, y, h): (f32, f32, f32)) -> Option<Frame> {
+fn ink(pixels: &RgbImage, (x, y, h): (f32, f32, f32), gap: std::ops::Range<u32>) -> Option<Frame> {
     let x1 = (x - h * 0.55).round() as u32;
     let x2 = (x + h * 0.55).round() as u32;
     let y1 = (y - h * 0.42).round() as u32;
     let y2 = (y + h * 0.42).round() as u32;
-    if x2 >= pixels.width() || y2 >= pixels.height() {
+    // Two tight crops can both confirm the last digit of a wider quantity.
+    // Reject other ink anywhere between the description and price, including
+    // raised marks just above the digit. Skip unusually wide gaps outright.
+    let top_guard = (y - h * 0.5).floor() as u32;
+    let bottom_guard = (y + h * 0.5).floor() as u32;
+    if gap.start >= x1
+        || gap.end <= x2
+        || gap.end > pixels.width()
+        || gap.len() as f32 > 20. * h
+        || bottom_guard > pixels.height()
+        || y < h * 0.5
+    {
         return None;
     }
     let luma = |x, y| {
@@ -91,15 +102,25 @@ fn ink(pixels: &RgbImage, (x, y, h): (f32, f32, f32)) -> Option<Frame> {
         (u16::from(r) + 2 * u16::from(g) + u16::from(b)) / 4
     };
     let bg = luma(x1, y1);
+    let paper = pixels[(x1, y1)].0;
     let (mut left, mut top, mut right, mut bottom) = (x2, y2, x1, y1);
     let mut count = 0;
-    for j in y1..=y2 {
+    for j in top_guard..bottom_guard {
         let mut any = false;
-        for i in x1..=x2 {
-            if luma(i, j).abs_diff(bg) >= 60 {
-                if i == x1 || i == x2 || j == y1 || j == y2 {
+        for i in gap.clone() {
+            if i <= x1 || i >= x2 || j <= y1 || j >= y2 {
+                // Even a faint or coloured unit rules out a bare digit.
+                if pixels[(i, j)]
+                    .0
+                    .into_iter()
+                    .zip(paper)
+                    .any(|(p, b)| p.abs_diff(b) >= 24)
+                {
                     return None;
                 }
+                continue;
+            }
+            if luma(i, j).abs_diff(bg) >= 60 {
                 left = left.min(i);
                 top = top.min(j);
                 right = right.max(i + 1);
@@ -185,9 +206,13 @@ pub(super) fn recover(
         start = end;
     }
     let mut added = Vec::new();
-    for (i, (start, _)) in rows.iter().enumerate() {
+    for (i, (start, row)) in rows.iter().enumerate() {
         check_active(cancel)?;
-        let Some(glyph) = suspected(&rows, i).and_then(|at| ink(pixels, at)) else {
+        let Some(at) = suspected(&rows, i) else {
+            continue;
+        };
+        let gap = right(&row[1]).ceil() as u32..row[2].frame.left.floor() as u32;
+        let Some(glyph) = ink(pixels, at, gap) else {
             continue;
         };
         added.push((start + 2, glyph));
@@ -246,7 +271,7 @@ mod tests {
                 let image = RgbImage::from_fn(60, 60, |x, y| {
                     image::Rgb([if mark(x, y) { 255 - bg } else { bg }; 3])
                 });
-                ink(&image, (30., 30., 36.))
+                ink(&image, (30., 30., 36.), 0..60)
             };
             assert!(check(|_, _| false).is_none());
             assert!(check(|x, _| x == 30).is_none());
@@ -256,6 +281,49 @@ mod tests {
                 check(|x, y| (25..35).contains(&x) && (23..37).contains(&y) && (x < 28 || y < 26))
                     .is_some()
             );
+        }
+    }
+
+    #[test]
+    fn a_confirmable_digit_must_be_the_only_ink_in_the_quantity_cell() {
+        for paper in [0u8, 255] {
+            let check = |mark: fn(u32, u32) -> bool| {
+                let pixels = RgbImage::from_fn(200, 100, |x, y| {
+                    let digit =
+                        (96..106).contains(&x) && (43..57).contains(&y) && (x < 99 || y < 46);
+                    image::Rgb(
+                        [if digit || mark(x, y) {
+                            255 - paper
+                        } else {
+                            paper
+                        }; 3],
+                    )
+                });
+                ink(&pixels, (100., 50., 40.), 25..175)
+            };
+            assert!(check(|_, _| false).is_some());
+            // Spaced tens, trailing units, a minus sign and a raised note.
+            assert!(check(|x, y| (68..72).contains(&x) && (44..56).contains(&y)).is_none());
+            assert!(check(|x, y| (140..153).contains(&x) && (46..55).contains(&y)).is_none());
+            assert!(check(|x, y| (36..46).contains(&x) && (49..51).contains(&y)).is_none());
+            assert!(check(|x, y| (107..111).contains(&x) && (31..33).contains(&y)).is_none());
+            // Other fields and neighbouring rows are outside this cell.
+            assert!(check(|x, y| !(25..175).contains(&x) || !(30..70).contains(&y)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_faint_or_coloured_unit_can_have_almost_the_same_luminance_as_the_paper() {
+        let mut image = RgbImage::from_fn(200, 100, |x, y| {
+            let digit = (96..106).contains(&x) && (43..57).contains(&y) && (x < 99 || y < 46);
+            image::Rgb([if digit { 0 } else { 128 }; 3])
+        });
+        assert!(ink(&image, (100., 50., 40.), 25..175).is_some());
+        for mark in [[164, 164, 164], [168, 128, 88]] {
+            for i in 135..141 {
+                image[(i, 50)] = image::Rgb(mark);
+            }
+            assert!(ink(&image, (100., 50., 40.), 25..175).is_none());
         }
     }
 
