@@ -168,7 +168,7 @@ impl SettingsView {
         let saved = self.model.update(cx, |state, cx| {
             let mut next = state.settings.clone();
             next.http_collection = !next.http_collection;
-            state.store.save(&next)?;
+            state.store.save_change(&state.settings, &next)?;
             state.settings = next;
             cx.notify();
             Ok::<_, anyhow::Error>(())

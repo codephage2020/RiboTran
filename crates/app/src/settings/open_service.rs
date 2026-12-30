@@ -230,7 +230,7 @@ impl SettingsView {
         let saved = self.model.update(cx, |state, cx| {
             let mut next = state.settings.clone();
             next.server_enabled = enabled;
-            state.store.save(&next)?;
+            state.store.save_change(&state.settings, &next)?;
             state.settings = next;
             state.reconcile_server(cx);
             cx.notify();

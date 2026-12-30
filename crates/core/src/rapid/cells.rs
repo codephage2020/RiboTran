@@ -1,5 +1,6 @@
 //! Recover isolated upright cells after RustO rotates tall boxes by 90 degrees.
 //! Keep the original recognition threshold after inspecting these boxes.
+mod missing;
 use super::{ServiceError, check_active};
 use image::RgbImage;
 use rusto::{RustO, TextResult, image_impl::Mat};
@@ -47,8 +48,7 @@ fn cell(row: &[TextResult]) -> bool {
         && after.frame.left - f.left - f.width >= f.height * 0.5
 }
 
-fn crop(pixels: &RgbImage, item: &TextResult) -> Option<Mat> {
-    let f = item.frame;
+fn crop(pixels: &RgbImage, f: rusto::Frame) -> Option<Mat> {
     if !(f.top >= 0.0 && f.left >= 0.0) {
         return None;
     }
@@ -85,7 +85,7 @@ pub(super) fn refine(
         check_active(cancel)?;
         let (ids, crops): (Vec<_>, Vec<_>) = indices
             .iter()
-            .filter_map(|&i| Some((i, crop(pixels, &items[i])?)))
+            .filter_map(|&i| Some((i, crop(pixels, items[i].frame)?)))
             .unzip();
         if crops.is_empty() {
             continue;
@@ -102,7 +102,7 @@ pub(super) fn refine(
         }
     }
     items.retain(|item| item.score >= engine.global.text_score);
-    Ok(())
+    missing::recover(engine, pixels, items, cancel)
 }
 
 #[cfg(test)]
@@ -172,9 +172,9 @@ mod tests {
     #[test]
     fn rejects_crops_outside_the_image() {
         let image = RgbImage::new(141, 51);
-        assert!(crop(&image, &row()[1]).is_some());
-        assert!(crop(&image, &item(121., 20.8, 30.1, "9")).is_none());
-        assert!(crop(&image, &item(-2., 20.8, 30.1, "9")).is_none());
-        assert!(crop(&image, &item(120., 20.8, 31.1, "9")).is_none());
+        assert!(crop(&image, row()[1].frame).is_some());
+        assert!(crop(&image, item(121., 20.8, 30.1, "9").frame).is_none());
+        assert!(crop(&image, item(-2., 20.8, 30.1, "9").frame).is_none());
+        assert!(crop(&image, item(120., 20.8, 31.1, "9").frame).is_none());
     }
 }

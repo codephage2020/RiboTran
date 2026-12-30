@@ -145,7 +145,7 @@ impl SettingsView {
                             let result = this.model.update(cx, |state, cx| {
                                 let mut next = state.settings.clone();
                                 next.check_updates = !next.check_updates;
-                                state.store.save(&next)?;
+                                state.store.save_change(&state.settings, &next)?;
                                 state.settings = next;
                                 if state.settings.check_updates {
                                     state.check_updates(cx);

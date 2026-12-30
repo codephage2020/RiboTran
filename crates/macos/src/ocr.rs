@@ -6,6 +6,7 @@ mod inline;
 mod labels;
 mod layout;
 mod scroll;
+mod tails;
 mod terms;
 use image::GrayImage;
 use std::path::Path;
@@ -193,6 +194,15 @@ fn recognize(
         }
     }
     if let Some(img) = pixels {
+        if table {
+            tails::recheck(&mut lines, |b| {
+                let mut roi = read_lines(&handler, Pass::Cell(b), None, cancel).ok()?;
+                if roi.len() != 1 {
+                    return None;
+                }
+                Some((roi.remove(0), detail::crop(img, b, 0.45, cancel)?))
+            });
+        }
         detail::sentences(&mut lines, img, cancel);
         labels::refine(&mut lines, img, cancel);
     }
@@ -309,6 +319,7 @@ enum Pass {
     AutoCpu,
     Labels,
     Row(CGRect),
+    Cell(CGRect),
     Code(CGRect),
     Chinese,
     English,
@@ -343,9 +354,9 @@ fn read_lines(
     // Let Vision choose the language per observation in the primary pass.
     request.setAutomaticallyDetectsLanguage(matches!(
         pass,
-        Pass::Auto | Pass::AutoCpu | Pass::Labels | Pass::Row(_) | Pass::Code(_)
+        Pass::Auto | Pass::AutoCpu | Pass::Labels | Pass::Row(_) | Pass::Cell(_) | Pass::Code(_)
     ));
-    if let Pass::Row(mut b) | Pass::Code(mut b) = pass {
+    if let Pass::Row(mut b) | Pass::Cell(mut b) | Pass::Code(mut b) = pass {
         // Vision returns row coordinates relative to the full input. Add a
         // small margin, clamped to Vision's normalized image rectangle.
         let left = (b.origin.x - b.size.width * 0.02).max(0.);
@@ -357,7 +368,7 @@ fn read_lines(
         // SAFETY: the request has not been submitted and the region is in bounds.
         unsafe { request.setRegionOfInterest(b) };
     }
-    if matches!(pass, Pass::English | Pass::AutoCpu) {
+    if matches!(pass, Pass::English | Pass::AutoCpu | Pass::Cell(_)) {
         // Avoid a second Neural Engine model compilation on the fallback path.
         // Selecting the main compute stage alone still compiles it on macOS.
         // SAFETY: this request is local and has not been submitted to Vision.

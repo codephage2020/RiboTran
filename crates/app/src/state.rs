@@ -204,9 +204,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn load(cx: &mut Context<Self>) -> Self {
-        let store = Store::new();
-        let settings = store.load().unwrap_or_default();
+    pub fn load(store: Store, settings: Settings, cx: &mut Context<Self>) -> Self {
         // Allow Vision initialization to overlap Keychain and window setup.
         #[cfg(target_os = "macos")]
         if settings.recognize_service == ribotran_core::config::SYSTEM_OCR {

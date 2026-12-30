@@ -169,7 +169,18 @@ impl SettingsView {
         let Some(id) = self.selected_id(kind) else {
             return;
         };
-        match keychain::delete_service_secret(kind, &id, field.key) {
+        let state = self.model.read(cx);
+        let guard = match state.store.lock_current(&state.settings) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.fail(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let deleted = keychain::delete_service_secret(kind, &id, field.key);
+        drop(guard);
+        match deleted {
             Ok(()) => {
                 self.model.update(cx, |state, cx| {
                     state.reload_service_secrets();
@@ -314,7 +325,7 @@ fn save_service_entry(
 ) -> anyhow::Result<()> {
     let mut next = settings.clone();
     next.set_service_entry(entry);
-    secrets.save(store, &next)?;
+    secrets.save_change(store, settings, &next)?;
     *settings = next;
     Ok(())
 }

@@ -138,7 +138,7 @@ impl SettingsView {
         }
         let result = self.model.update(cx, |state, cx| {
             let settings = catalog_settings(&state.settings, kind, id, primary);
-            state.store.save(&settings)?;
+            state.store.save_change(&state.settings, &settings)?;
             state.settings = settings;
             // The keychain can outlive a configuration file. A newly listed
             // service must show the same saved fields as it would after restart.
@@ -190,7 +190,7 @@ impl SettingsView {
         let result = self.model.update(cx, |state, cx| {
             let mut next = state.settings.clone();
             next.remove_service(kind, id);
-            secrets.save(&state.store, &next)?;
+            secrets.save_change(&state.store, &state.settings, &next)?;
             state.settings = next;
             state.reload_service_secrets();
             cx.notify();
@@ -235,7 +235,7 @@ impl SettingsView {
                     };
                 }
             }
-            state.store.save(&next).map(|_| {
+            state.store.save_change(&state.settings, &next).map(|_| {
                 state.settings = next;
                 cx.notify();
             })

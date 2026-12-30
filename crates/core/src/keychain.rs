@@ -223,14 +223,20 @@ impl SecretChanges {
     }
 
     /// Publish the settings only after all keychain writes succeed. A failed
-    /// write or config rename restores each account already changed.
-    pub fn save(self, store: &crate::Store, settings: &Settings) -> anyhow::Result<()> {
-        self.apply(load_secret, save_secret, || store.save(settings))
+    /// write or config rename rolls back accounts still holding our changes.
+    pub fn save_change(
+        self,
+        store: &crate::Store,
+        current: &Settings,
+        next: &Settings,
+    ) -> anyhow::Result<()> {
+        let edit = store.lock_current(current)?;
+        self.apply(load_secret, save_secret, || edit.commit(current, next))
     }
 
     fn apply(
         self,
-        read: impl Fn(&str) -> Result<Option<String>, KeychainError>,
+        mut read: impl FnMut(&str) -> Result<Option<String>, KeychainError>,
         mut write: impl FnMut(&str, &str) -> Result<(), KeychainError>,
         persist: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
@@ -242,15 +248,25 @@ impl SecretChanges {
                 let old = read(&account)?.unwrap_or_default();
                 if old != value {
                     write(&account, &value)?;
-                    backups.push((account, old));
+                    backups.push((account, old, value));
                 }
             }
             persist()
         })();
         if let Err(error) = result {
             let mut restored = true;
-            for (account, value) in backups.into_iter().rev() {
-                if write(&account, &value).is_err() {
+            for (account, old, written) in backups.into_iter().rev() {
+                // A different editor may have replaced this key meanwhile.
+                // Leave a newer or unreadable value untouched.
+                let Ok(current) = read(&account) else {
+                    restored = false;
+                    continue;
+                };
+                let current = current.as_deref().unwrap_or_default();
+                if current == old {
+                    continue;
+                }
+                if current != written || write(&account, &old).is_err() {
                     restored = false;
                 }
             }
@@ -470,6 +486,18 @@ mod tests {
         assert_eq!(partial.len(), 1);
     }
 
+    fn account_reads<const N: usize>(
+        values: [Option<&str>; N],
+    ) -> impl FnMut(&str) -> Result<Option<String>, KeychainError> {
+        let mut values = values.into_iter();
+        move |_| {
+            Ok(values
+                .next()
+                .expect("unexpected account read")
+                .map(str::to_owned))
+        }
+    }
+
     #[test]
     fn failed_config_save_restores_the_model_key_including_an_empty_account() {
         for previous in [None, Some("old")] {
@@ -477,7 +505,7 @@ mod tests {
             edits.set_model_key("new");
             let mut writes = Vec::new();
             let result = edits.apply(
-                |_| Ok(previous.map(str::to_owned)),
+                account_reads([previous, Some("new")]),
                 |account, value| {
                     assert_eq!(account, ACCOUNT);
                     writes.push(value.to_owned());
@@ -491,6 +519,65 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_a_changed_or_unreadable_key_and_restores_other_accounts() {
+        for latest in [
+            Ok(Some("changed elsewhere".to_owned())),
+            Ok(None),
+            Err(KeychainError::Denied),
+        ] {
+            let mut edits = SecretChanges::default();
+            edits.set_model_key("draft");
+            edits.set_server_token("new token");
+            let mut reads = [
+                Ok(None),
+                Ok(Some("old token".into())),
+                latest,
+                Ok(Some("draft".into())),
+            ]
+            .into_iter();
+            let mut writes = Vec::new();
+            let error = edits
+                .apply(
+                    |_| reads.next().unwrap(),
+                    |account, value| {
+                        writes.push((account.to_owned(), value.to_owned()));
+                        Ok(())
+                    },
+                    || anyhow::bail!("configuration changed"),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("密钥未能恢复"));
+            assert_eq!(
+                writes,
+                [
+                    (ACCOUNT.to_owned(), "draft".to_owned()),
+                    (SERVER_TOKEN_ACCOUNT.to_owned(), "new token".to_owned()),
+                    (ACCOUNT.to_owned(), String::new()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_of_a_deletion_keeps_a_newly_created_token() {
+        let mut edits = SecretChanges::default();
+        edits.remove_server_token();
+        let mut writes = Vec::new();
+        let error = edits
+            .apply(
+                account_reads([Some("old"), Some("new")]),
+                |_, value| {
+                    writes.push(value.to_owned());
+                    Ok(())
+                },
+                || anyhow::bail!("configuration changed"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("密钥未能恢复"));
+        assert_eq!(writes, [""]);
+    }
+
+    #[test]
     fn a_rejected_service_field_reverts_earlier_writes_without_publishing() {
         let mut edits = SecretChanges::default();
         for field in ["first", "second"] {
@@ -498,7 +585,7 @@ mod tests {
         }
         let mut writes = Vec::new();
         let result = edits.apply(
-            |_| Ok(Some("saved".into())),
+            account_reads([Some("saved"), Some("saved"), Some("draft")]),
             |account, value| {
                 if account.ends_with(":second") {
                     return Err(KeychainError::Denied);
@@ -518,8 +605,15 @@ mod tests {
         edits.remove_service_field(ServiceKind::Recognize, "sample", "token");
         let legacy = legacy_account("sample", "token");
         let mut writes = Vec::new();
+        let mut legacy_values = account_reads([Some("prior"), None]);
         let result = edits.apply(
-            |account| Ok((account == legacy).then(|| "prior".into())),
+            |account| {
+                if account == legacy {
+                    legacy_values(account)
+                } else {
+                    Ok(None)
+                }
+            },
             |account, value| {
                 assert_eq!(account, legacy);
                 writes.push(value.to_owned());
@@ -537,7 +631,7 @@ mod tests {
             let mut edits = SecretChanges::default();
             edits.set_model_key("replacement");
             let result = edits.apply(
-                |_| Ok(None),
+                account_reads([None, Some("replacement")]),
                 |_, value| {
                     if value.is_empty() {
                         return Err(KeychainError::Denied);

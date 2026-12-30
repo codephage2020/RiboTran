@@ -111,7 +111,8 @@ impl SettingsView {
         }
         settings.my_language = my;
         settings.foreign_language = other;
-        if let Err(error) = self.model.read(cx).store.save(&settings) {
+        let state = self.model.read(cx);
+        if let Err(error) = state.store.save_change(&state.settings, &settings) {
             self.fail(format!("语言保存失败，{error}"));
         } else {
             self.language_generation += 1;

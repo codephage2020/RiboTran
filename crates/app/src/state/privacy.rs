@@ -127,7 +127,7 @@ impl AppState {
             next.server_lan = false;
             next.http_collection = false;
         }
-        self.store.save(&next)?;
+        self.store.save_change(&self.settings, &next)?;
         self.stop_content_jobs(cx);
         self.settings = next;
         self.reconcile_server(cx);

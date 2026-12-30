@@ -144,6 +144,32 @@ impl HttpCredentials {
     }
 }
 
+// Only an HTTP request can carry cached credentials. MCP passes a per-call
+// cancellation flag through the same stages, including comparison workers.
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Http(&'a HttpCredentials),
+    Mcp(&'a Arc<AtomicBool>),
+}
+
+impl Context<'_> {
+    fn ensure_current(self) -> Result<(), String> {
+        match self {
+            Context::Http(http) => http.ensure_current(),
+            Context::Mcp(token) if token.load(Ordering::Acquire) => Err("请求已停止。".into()),
+            Context::Mcp(_) => Ok(()),
+        }
+    }
+}
+
+fn operation_cancel(context: Option<Context<'_>>) -> Arc<AtomicBool> {
+    match context {
+        Some(Context::Mcp(token)) => token.clone(),
+        Some(Context::Http(http)) => http.cancel.clone(),
+        None => Arc::default(),
+    }
+}
+
 type ImageSource<'a> = &'a dyn Fn() -> Result<Vec<u8>, String>;
 
 impl Tool {
@@ -161,6 +187,21 @@ impl Tool {
         self.run(self.settings()?, args, access, None)
     }
 
+    pub(crate) fn call_mcp(
+        self,
+        args: Value,
+        access: Access,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Output, String> {
+        self.run_with_credentials(
+            self.settings()?,
+            args,
+            access,
+            None,
+            Some(Context::Mcp(cancel)),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     pub fn http(self, args: Value) -> Result<Output, String> {
         self.http_with_credentials(args, None)
@@ -176,7 +217,7 @@ impl Tool {
             local_only: false,
             allow_collection: settings.http_collection,
         };
-        self.run_with_credentials(settings, args, access, None, credentials)
+        self.run_with_credentials(settings, args, access, None, credentials.map(Context::Http))
     }
 
     /// Test the same saved defaults as an agent. Use built-in inputs, a stable
@@ -204,7 +245,13 @@ impl Tool {
             local_only: !allow_remote,
             allow_collection: false,
         };
-        match self.run_with_credentials(settings, args, access, None, Some(credentials))? {
+        match self.run_with_credentials(
+            settings,
+            args,
+            access,
+            None,
+            Some(Context::Http(credentials)),
+        )? {
             Output::Data(data) => data
                 .as_str()
                 .or_else(|| data["text"].as_str())
@@ -233,7 +280,7 @@ impl Tool {
             args,
             Access::default(),
             Some(read),
-            credentials,
+            credentials.map(Context::Http),
         )
     }
 
@@ -253,7 +300,7 @@ impl Tool {
         args: Value,
         access: Access,
         image: Option<ImageSource<'_>>,
-        credentials: Option<&HttpCredentials>,
+        credentials: Option<Context<'_>>,
     ) -> Result<Output, String> {
         if let Some(credentials) = credentials {
             credentials.ensure_current()?;
@@ -689,7 +736,7 @@ fn ocr(
     image: &[u8],
     translate: bool,
     to: Option<&str>,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<String, String> {
     let secrets = service_secrets(
         settings,
@@ -697,7 +744,13 @@ fn ocr(
         &settings.recognize_service,
         credentials,
     )?;
-    let result = recognize_image(settings, &secrets, image, to, &request_cancel(credentials))?;
+    let result = recognize_image(
+        settings,
+        &secrets,
+        image,
+        to,
+        &operation_cancel(credentials),
+    )?;
     if let Some(credentials) = credentials {
         credentials.ensure_current()?;
     }
@@ -717,7 +770,7 @@ fn synthesize(
     settings: &Settings,
     text: &str,
     lang: Option<&str>,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<tts::Speech, String> {
     let def = service::definition(ServiceKind::Tts, &settings.tts_service)
         .ok_or("请在设置中选择朗读服务。")?;
@@ -728,7 +781,7 @@ fn synthesize(
         _ => tts::speech_language(text, &settings.my_language, &settings.foreign_language),
     };
     let secrets = service_secrets(settings, ServiceKind::Tts, def.id, credentials)?;
-    let cancel = request_cancel(credentials);
+    let cancel = operation_cancel(credentials);
     let audio = tts::synthesize_with_cancel(def, &entry, &secrets, text, &language, &cancel)
         .map_err(|e| e.explanation())?;
     if let Some(credentials) = credentials {
@@ -767,16 +820,19 @@ pub(crate) fn service_uses_secrets(settings: &Settings, kind: ServiceKind, id: &
 }
 
 pub(crate) fn request_cancel(credentials: Option<&HttpCredentials>) -> Arc<AtomicBool> {
-    credentials.map(|c| c.cancel.clone()).unwrap_or_default()
+    operation_cancel(credentials.map(Context::Http))
 }
 
 fn service_secrets(
     settings: &Settings,
     kind: ServiceKind,
     id: &str,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<ServiceSecrets, String> {
-    if let Some(credentials) = credentials {
+    if let Some(context) = credentials {
+        context.ensure_current()?;
+    }
+    if let Some(Context::Http(credentials)) = credentials {
         return credentials.secrets_for(settings, kind, id);
     }
     if !service_uses_secrets(settings, kind, id) {
@@ -785,8 +841,11 @@ fn service_secrets(
     keychain::secrets_for(kind, id).map_err(|error| error.guidance())
 }
 
-fn model_key(settings: &Settings, credentials: Option<&HttpCredentials>) -> Result<String, String> {
-    if let Some(credentials) = credentials {
+fn model_key(settings: &Settings, credentials: Option<Context<'_>>) -> Result<String, String> {
+    if let Some(context) = credentials {
+        context.ensure_current()?;
+    }
+    if let Some(Context::Http(credentials)) = credentials {
         return credentials.model_key(settings).map(str::to_owned);
     }
     if !settings.is_model_service_complete(true) {
@@ -808,7 +867,7 @@ fn translate_many(
     settings: &Settings,
     values: &Value,
     to: Option<&str>,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     let texts = values
         .as_array()
@@ -847,7 +906,7 @@ fn translate_passages(
     settings: &Settings,
     texts: Vec<String>,
     to: Option<&str>,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<(String, Vec<String>), String> {
     if texts.len() > PAGE_MAX_TEXTS {
         return Err(format!("一次最多翻译 {PAGE_MAX_TEXTS} 段，请分批请求"));
@@ -873,7 +932,7 @@ fn translate_passages(
         return Ok((target, output));
     }
 
-    let cancel = request_cancel(credentials);
+    let cancel = operation_cancel(credentials);
     if let Some(credentials) = credentials {
         credentials.ensure_current()?;
     }
@@ -966,7 +1025,7 @@ fn translate_text_with_credentials(
     text: &str,
     from: Option<&str>,
     to: Option<&str>,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1019,7 +1078,7 @@ fn service_translate(
     text: &str,
     source: Lang,
     target: Lang,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<String, String> {
     let definition = settings
         .translate_service_definition()
@@ -1037,7 +1096,7 @@ fn service_translate(
         source,
         target,
         settings.custom_translation_prompt(),
-        &request_cancel(credentials),
+        &operation_cancel(credentials),
     )
     .map_err(|error| error.explanation())?;
     if let Some(image) = result.image {
@@ -1073,7 +1132,7 @@ fn model_translate(
     text: &str,
     target: &str,
     (my, foreign): (String, String),
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<String, String> {
     let api_key = model_key(settings, credentials)?;
     if crate::local_ai::use_local_model(settings, &api_key) {
@@ -1081,12 +1140,12 @@ fn model_translate(
             text,
             target,
             &settings.prompt_for(TRANSLATE_ID),
-            &request_cancel(credentials),
+            &operation_cancel(credentials),
             |_| {},
         );
     }
     let request = ProcessingRequest::panel(text.to_string(), TRANSLATE_ID.to_string(), my, foreign);
-    let cancel = request_cancel(credentials);
+    let cancel = operation_cancel(credentials);
     let mut reply = String::new();
     provider::send_recovering_length(&request, settings, &api_key, &cancel, &mut |delta| {
         reply.push_str(delta)
@@ -1103,6 +1162,28 @@ fn model_translate(
 mod tests {
     use super::*;
     use ribotran_core::ServiceEntry;
+
+    #[test]
+    fn cancelled_mcp_calls_stop_before_starting_the_next_stage() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let context = Some(Context::Mcp(&flag));
+        let settings = Settings::default();
+        assert!(Arc::ptr_eq(&flag, &operation_cancel(context)));
+        assert!(model_key(&settings, context).is_err());
+        assert!(service_secrets(&settings, ServiceKind::Recognize, "rapid", context).is_err());
+        assert!(
+            Tool::Detect
+                .run_with_credentials(
+                    settings,
+                    json!({"text":"hello"}),
+                    Access::LOCAL,
+                    None,
+                    context
+                )
+                .is_err()
+        );
+        assert!(!operation_cancel(None).load(Ordering::Acquire));
+    }
 
     #[test]
     fn switching_policy_while_picking_a_screenshot_discards_it_before_ocr() {
@@ -1127,7 +1208,7 @@ mod tests {
                     credentials.revoke();
                     Ok(b"discard this selection".to_vec())
                 }),
-                Some(&credentials),
+                Some(Context::Http(&credentials)),
             );
             assert!(credentials.ensure_current().is_err());
             assert_eq!(result.err(), credentials.ensure_current().err());
@@ -1150,8 +1231,9 @@ mod tests {
             "",
             &secrets,
         );
-        let current = Some(&credentials);
-        let cancel = request_cancel(current);
+        let current = Some(Context::Http(&credentials));
+        let cancel = request_cancel(Some(&credentials));
+        assert!(Arc::ptr_eq(&cancel, &operation_cancel(current)));
         assert!(!cancel.load(Ordering::Acquire));
         credentials.revoke();
         assert!(cancel.load(Ordering::Acquire));

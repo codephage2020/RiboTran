@@ -77,7 +77,7 @@ impl SettingsView {
         let result = self.model.update(cx, |state, cx| {
             let mut next = state.settings.clone();
             next.glossary = terms;
-            state.store.save(&next)?;
+            state.store.save_change(&state.settings, &next)?;
             state.settings = next;
             cx.notify();
             Ok::<_, anyhow::Error>(())

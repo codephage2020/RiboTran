@@ -178,7 +178,17 @@ impl SettingsView {
             self.model_save_error(MODEL_CONFLICT, cx);
             return;
         }
-        match keychain::delete_api_key() {
+        let state = self.model.read(cx);
+        let guard = match state.store.lock_current(&state.settings) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.model_save_error(error.to_string(), cx);
+                return;
+            }
+        };
+        let deleted = keychain::delete_api_key();
+        drop(guard);
+        match deleted {
             Ok(()) => {
                 self.model.update(cx, |state, cx| {
                     state.api_key.clear();
@@ -274,7 +284,7 @@ impl SettingsView {
             secrets.set_model_key(&entered_key);
             entered_key
         };
-        if let Err(error) = secrets.save(&store, &settings) {
+        if let Err(error) = secrets.save_change(&store, &self.model.read(cx).settings, &settings) {
             self.model_save_error(error.to_string(), cx);
             return false;
         }

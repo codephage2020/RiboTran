@@ -7,6 +7,8 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions, point, prelude::*, px, size,
 };
 
+use ribotran_core::{Settings, Store};
+
 use crate::document_view::DocumentView;
 use crate::layer::LayerView;
 use crate::panel::{self, PanelView};
@@ -22,11 +24,11 @@ pub struct Services {
 
 impl Global for Services {}
 
-pub fn init(cx: &mut App) {
+pub fn init(store: Store, settings: Settings, cx: &mut App) {
     crate::platform::app::set_accessory_activation_policy();
     bind_keys(cx);
 
-    let state = cx.new(AppState::load);
+    let state = cx.new(|cx| AppState::load(store, settings, cx));
     // A profile without secrets starts synchronously. Defer its launch
     // actions only after the global state, windows and UI receiver exist.
     let ready_at_start = state.read(cx).credentials == crate::state::CredentialAccess::Ready;

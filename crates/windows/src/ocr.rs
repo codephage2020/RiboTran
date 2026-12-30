@@ -159,6 +159,15 @@ fn wait_for_ocr(
 }
 
 pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<String, OcrError> {
+    let text = match recognize_page(bytes, cancel)? {
+        Page::Native(text) => text,
+        Page::Regions(regions, _) => ribotran_ocr_layout::render(regions),
+    };
+    check_active(cancel)?;
+    Ok(text)
+}
+
+fn recognize_page(bytes: &[u8], cancel: &AtomicBool) -> Result<Page, OcrError> {
     use image::ImageDecoder;
     check_active(cancel)?;
     let decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -203,27 +212,20 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
 
     check_active(cancel)?;
     let engine = create_engine()?;
-    let text = match read_page(&engine, &bitmap, cancel)? {
-        Page::Native(text) => text,
-        Page::Regions(mut regions, angle) => {
-            mixed::refine(&mut regions, cancel, || {
-                let Some(english) = english_engine(&engine) else {
-                    return Ok(None);
-                };
-                let Page::Regions(page, other_angle) = read_page(&english, &bitmap, cancel)? else {
-                    return Ok(None);
-                };
-                Ok(
-                    mixed::same_coordinates(angle, other_angle, width, height, &page)
-                        .then_some(page),
-                )
-            })?;
-            drop(bitmap);
-            ribotran_ocr_layout::render(regions)
-        }
-    };
+    let mut page = read_page(&engine, &bitmap, cancel)?;
+    if let Page::Regions(regions, angle) = &mut page {
+        mixed::refine(regions, cancel, || {
+            let Some(english) = english_engine(&engine) else {
+                return Ok(None);
+            };
+            let Page::Regions(page, other_angle) = read_page(&english, &bitmap, cancel)? else {
+                return Ok(None);
+            };
+            Ok(mixed::same_coordinates(*angle, other_angle, width, height, &page).then_some(page))
+        })?;
+    }
     check_active(cancel)?;
-    Ok(text)
+    Ok(page)
 }
 
 enum Page {
@@ -414,6 +416,73 @@ fn collapse_cjk_spaces(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an installed Windows OCR language pack"]
+    fn public_winrt_layout() {
+        // Only these public fixtures can produce geometry diagnostics.
+        let fixtures: [(&str, &[u8]); 2] = [
+            (
+                "ferry-log",
+                include_bytes!("../../../tests/ocr/ferry-log.png"),
+            ),
+            (
+                "workshop-handout",
+                include_bytes!("../../../tests/ocr/workshop-handout.jpg"),
+            ),
+        ];
+        for (id, bytes) in fixtures {
+            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .unwrap()
+                .into_dimensions()
+                .unwrap();
+            let (regions, angle) = match recognize_page(bytes, &AtomicBool::new(false))
+                .unwrap_or_else(|_| panic!("WinRT failed on {id}"))
+            {
+                Page::Regions(regions, angle) => (regions, angle),
+                Page::Native(text) => {
+                    assert!(!text.trim().is_empty(), "{id}");
+                    println!("WinRT layout {id} uses native line order");
+                    continue;
+                }
+            };
+            let rendered = ribotran_ocr_layout::render(regions.clone());
+            assert!(!rendered.trim().is_empty() && angle.is_finite(), "{id}");
+            // Allow for deskewed coordinates and one pixel of rounding.
+            let (w, h) = (f64::from(width), f64::from(height));
+            let skew = angle.to_radians().sin().abs();
+            let mut cells: Vec<_> = rendered.split(['\n', '\t']).collect();
+            println!(
+                "\nWinRT layout {id} size={width}x{height} angle={angle:.4} count={}",
+                regions.len()
+            );
+            for (index, r) in regions.iter().enumerate() {
+                assert!(
+                    0.0 <= r.left
+                        && r.left < r.right
+                        && r.right <= w + h * skew + 1.0
+                        && 0.0 <= r.top
+                        && r.top < r.bottom
+                        && r.bottom <= h + w * skew + 1.0,
+                    "{id} invalid bounds at index {index}"
+                );
+                // One-based rendered position. A joined fragment has no exact slot.
+                let slot = cells
+                    .iter()
+                    .position(|&cell| cell == r.text)
+                    .map_or(0, |i| {
+                        cells[i] = "";
+                        i + 1
+                    });
+                println!(
+                    "WinRT box {id} index={index} slot={slot} ltrb={:.2},{:.2},{:.2},{:.2}",
+                    r.left, r.top, r.right, r.bottom
+                );
+            }
+        }
+        println!("Verified public WinRT layout bounds");
+    }
 
     fn word(text: &str, left: f64, right: f64) -> Region {
         Region {

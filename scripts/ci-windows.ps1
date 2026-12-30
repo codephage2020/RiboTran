@@ -146,6 +146,12 @@ switch ($Stage) {
             throw 'Expected one Windows x64 test ZIP from this build.'
         }
         Test-PortableApp $zips[0].FullName $Matches[1]
+        $layout = @(cargo test --locked -p ribotran-windows --lib '--' --ignored --exact ocr::tests::public_winrt_layout --nocapture --test-threads=1)
+        $layoutExit = $LASTEXITCODE
+        $layout | ForEach-Object { Write-Host $_ }
+        if ($layoutExit -ne 0 -or $layout -cnotcontains 'Verified public WinRT layout bounds') {
+            throw 'Windows OCR layout test failed or did not run.'
+        }
         Save-VerifiedBuild $zips[0]
     }
 }

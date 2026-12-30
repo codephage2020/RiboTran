@@ -22,7 +22,7 @@ pub(super) fn lookup(
     to: Option<&str>,
     service: Option<&str>,
     local_only: bool,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     if let Some(credentials) = credentials {
         credentials.ensure_current()?;
@@ -59,7 +59,7 @@ pub(super) fn lookup(
         Lang::En,
         target,
         None,
-        &request_cancel(credentials),
+        &operation_cancel(credentials),
     )
     .map_err(|error| error.explanation())?;
     let pronunciations: Vec<_> = result
@@ -85,7 +85,7 @@ pub(super) fn compare(
     from: Option<&str>,
     to: Option<&str>,
     local_only: bool,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     let ids = services
         .as_array()
@@ -162,7 +162,7 @@ fn action(
     id: &str,
     source: &str,
     engine: WritingService,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<String, String> {
     if id == TRANSLATE_ID {
         return Err("翻译请使用 translate。".into());
@@ -180,7 +180,7 @@ fn action(
     }
     let (my, foreign) = settings.request_languages();
     let request = ProcessingRequest::panel(source.into(), id.into(), my, foreign);
-    let cancel = request_cancel(credentials);
+    let cancel = operation_cancel(credentials);
     let result = if engine == WritingService::Model {
         let mut text = String::new();
         let key = model_key(&settings, credentials)?;
@@ -204,7 +204,7 @@ pub(super) fn write(
     text: &str,
     args: &Value,
     local_only: bool,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     let field = |name: &str| args[name].as_str().map(str::trim);
     if let Some(id) = field("service") {
@@ -314,7 +314,13 @@ pub(super) fn write(
         && text.chars().count() <= 500
         && !language::is_my_language(text, "简体中文");
     query.offer_translation = offer_translation;
-    let output = query.run(engine, settings, &key, &request_cancel(credentials), |_| {})?;
+    let output = query.run(
+        engine,
+        settings,
+        &key,
+        &operation_cancel(credentials),
+        |_| {},
+    )?;
     if tool == Tool::Explain {
         let reading = writing::reading(
             &output,
@@ -370,7 +376,7 @@ pub(super) fn writing_catalog(
 pub(super) fn document(
     settings: &Settings,
     args: &Value,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     let extension = args["format"]
         .as_str()
@@ -449,14 +455,14 @@ pub(super) fn collect(
     settings: &Settings,
     text: &str,
     result: &str,
-    credentials: Option<&HttpCredentials>,
+    credentials: Option<Context<'_>>,
 ) -> Result<Value, String> {
     let kind = ServiceKind::Collection;
     let def = service::definition(kind, &settings.collection_service)
         .ok_or("请先在「动作」里选用一个生词本。")?;
     let entry = settings.service_entry(kind, def.id);
     let secrets = service_secrets(settings, kind, def.id, credentials)?;
-    let cancel = request_cancel(credentials);
+    let cancel = operation_cancel(credentials);
     let message = ribotran_core::collection::collect_with_cancel(
         def, &entry, &secrets, text, result, &cancel,
     )

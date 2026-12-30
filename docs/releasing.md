@@ -24,7 +24,9 @@ node --test scripts/test-stage-release.cjs
 
 记录候选提交、系统版本、模型、语言对和包的 SHA-256。完成[工作消息回归](development.md#工作消息回归)，逐项复核漏句、反义、数字、时间、分工和承诺。自动检查、人工判读和真机操作分别记录。
 
-两台机器都要运行[整页 OCR 验收](../tests/ocr/README.md)，安装中文和英文识别组件并准备 Node.js 22 或 24。用 `--compare` 分别检查默认 Rapid OCR 和系统 OCR 的逐页错误率、阅读顺序、关键字段和表格行列。默认 Rapid 每页均须 `PASS`。系统 OCR 采用相同门槛，单列准确度与 `FAIL` 明细。两份结果必须完整，`measured` 均为零，任一引擎出现空结果、崩溃、超时或其他 `ERROR` 均阻断验收。macOS 还需用默认桌面模式核对双栏全文送译，检查 HTTP 和 MCP 返回的整张发票。
+两台机器都要准备 Node.js 22 或 24，运行[整页 OCR 验收](../tests/ocr/README.md)。Windows 至少需要一个可用的系统 OCR 语言包。记录日志里的 `System OCR packs`，按实装语言报告成绩。验证中文引擎配合英文引擎复核的路径时，需要中、英文包同时可用。
+
+用 `--compare` 分别检查默认 Rapid OCR 和系统 OCR 的逐页错误率、阅读顺序、关键字段和表格行列。默认 Rapid 每页均须 `PASS`。系统 OCR 采用相同门槛，单列准确度与 `FAIL` 明细。两份结果必须完整，`measured` 均为零，任一引擎出现空结果、崩溃、超时或其他 `ERROR` 均阻断验收。macOS 还需用默认桌面模式核对双栏全文送译，检查 HTTP 和 MCP 返回的整张发票。
 
 #### 复验候选包
 

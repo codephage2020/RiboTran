@@ -119,7 +119,7 @@ impl AppState {
             None
         };
 
-        if let Err(error) = secrets.save(&self.store, &next) {
+        if let Err(error) = secrets.save_change(&self.store, &self.settings, &next) {
             if same_port_rebind {
                 drop(replacement);
                 self.server = crate::server::start(previous_port, previous_policy).ok();

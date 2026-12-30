@@ -255,7 +255,8 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if let Err(error) = self.model.read(cx).store.save(&settings) {
+        let state = self.model.read(cx);
+        if let Err(error) = state.store.save_change(&state.settings, &settings) {
             services::reregister_hotkeys(&self.model.read(cx).settings);
             if self.recording.is_some() {
                 services::suspend_hotkeys();
@@ -278,10 +279,10 @@ impl SettingsView {
         let mut next = self.model.read(cx).settings.clone();
         next.launch_at_login = enabled;
         let state = self.model.read(cx);
-        if let Err(error) = state.store.save(&next) {
+        if let Err(error) = state.store.save_change(&state.settings, &next) {
             self.fail(format!("开机启动保存失败，{error}"));
         } else if let Err(error) = crate::login_item::set_enabled(enabled) {
-            let status = if state.store.save(&state.settings).is_ok() {
+            let status = if state.store.save_change(&next, &state.settings).is_ok() {
                 format!("开机启动设置失败，{error}")
             } else {
                 format!("开机启动设置失败，{error}。请检查配置目录权限并重试。")

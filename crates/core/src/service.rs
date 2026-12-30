@@ -376,7 +376,10 @@ pub const RECOGNIZE_SERVICES: &[ServiceDefinition] = &[
         id: "system",
         name: "系统 OCR",
         kind: ServiceKind::Recognize,
-        note: "本机识别，图片不上传",
+        #[cfg(target_os = "windows")]
+        note: "在本机识别，依赖已安装的 OCR 语言包。中英混排和票据建议用内置 Rapid OCR。",
+        #[cfg(not(target_os = "windows"))]
+        note: "在本机识别，效果随系统版本而异。中英混排和票据建议用内置 Rapid OCR。",
         fields: NONE,
         free: true,
     },
