@@ -121,6 +121,7 @@ fn object_name(object: HANDLE) -> String {
 }
 
 #[test]
+#[ignore = "needs an exclusive window station; required in verify.yml"]
 fn isolated_native_paste_undo_and_restore() {
     let original_station =
         unsafe { GetProcessWindowStation() }.expect("GetProcessWindowStation(original)");
@@ -166,7 +167,7 @@ fn isolated_native_paste_undo_and_restore() {
         )
         .expect("GetUserObjectInformationW(UOI_FLAGS)");
     }
-    assert_ne!(current, original_station);
+    assert!(current != original_station, "station was not switched");
     assert_eq!(flags.dwFlags & WSF_VISIBLE as u32, 0);
 
     let outcome = std::panic::catch_unwind(exercise_clipboard);
@@ -179,6 +180,7 @@ fn isolated_native_paste_undo_and_restore() {
     if let Err(payload) = outcome {
         std::panic::resume_unwind(payload);
     }
+    eprintln!("Verified private clipboard paste, undo and restoration");
 }
 
 fn exercise_clipboard() {
@@ -190,14 +192,17 @@ fn exercise_clipboard() {
     let saved = "RiboTran 原文 🌍";
     let draft = "校对后 🚆";
     write_text(saved);
-    assert_eq!(read_text().as_deref(), Some(saved));
+    assert!(
+        read_text().as_deref() == Some(saved),
+        "initial write failed"
+    );
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_err());
     let snapshot = PasteboardSnapshot::take();
     assert!(snapshot.is_complete() && !snapshot.is_empty());
     let (receipt, written) = write_text_if_unchanged(draft, snapshot.change_count).unwrap();
     assert!(written);
     assert_ne!(receipt, snapshot.change_count);
-    assert_eq!(read_text().as_deref(), Some(draft));
+    assert!(read_text().as_deref() == Some(draft), "draft write failed");
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_ok());
 
     // Direct the paste only to our own hidden edit control. No global key events.
@@ -231,11 +236,11 @@ fn exercise_clipboard() {
     unsafe { SendMessageW(field, WM_UNDO, None, None) };
     let undone = contents();
     unsafe { DestroyWindow(field) }.expect("DestroyWindow(private edit control)");
-    assert_eq!(pasted, format!("A{draft}Z"));
-    assert_eq!(undone, "A--Z");
+    assert!(pasted == format!("A{draft}Z"), "WM_PASTE failed");
+    assert!(undone == "A--Z", "WM_UNDO failed");
 
     assert!(restore_if_unchanged(&snapshot, receipt));
-    assert_eq!(read_text().as_deref(), Some(saved));
+    assert!(read_text().as_deref() == Some(saved), "restore failed");
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_err());
     assert!(!snapshot.is_complete());
     let snapshot = PasteboardSnapshot::take();
@@ -244,7 +249,10 @@ fn exercise_clipboard() {
     write_text("newer copy");
     assert!(write_text_if_unchanged("stale", receipt).is_none());
     assert!(!restore_if_unchanged(&snapshot, receipt));
-    assert_eq!(read_text().as_deref(), Some("newer copy"));
+    assert!(
+        read_text().as_deref() == Some("newer copy"),
+        "new copy was lost"
+    );
     assert!(restore_if_unchanged(&initial, change_count()));
     assert!(read_text().is_none());
 }

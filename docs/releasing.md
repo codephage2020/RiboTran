@@ -4,7 +4,9 @@
 
 仓库所有者向 `main` 推送或手动启动[常规检查](../.github/workflows/verify.yml)时，GitHub 在 Ubuntu 上检查网页、发版脚本、运行器保护规则和锁文件中的 grid 版本。
 
-桌面端的测试、打包和签名只在两台自托管电脑上执行。Mac mini 负责 macOS，Windows 电脑负责 Windows。仓库所有者手动发起实机工作流，两台电脑各自核验当前 `main` 上已审查的完整提交号。拉取请求保持关闭。
+公开仓库的常规检查还会在一次性 Windows 虚拟机上运行[真实剪贴板测试](../crates/windows/tests/clipboard.rs)。测试独占新建的非交互窗口站，在隐藏的编辑框里粘贴、撤销并恢复测试数据，核对后续复制受到保护。创建隔离环境失败、测试未执行或恢复失败都会使检查失败。
+
+完整应用的实机验收、打包和签名在两台自托管电脑上执行。Mac mini 负责 macOS，Windows 电脑负责 Windows。仓库所有者手动发起实机工作流，两台电脑各自核验当前 `main` 上已审查的完整提交号。拉取请求保持关闭。
 
 ## 准备 0.1.0
 
@@ -64,7 +66,7 @@ node -p "require('./scripts/stage-release.cjs').releaseNotes('0.1.0')"
 
 1. 核对本地提交、依赖锁文件、构建脚本和工作流。用 `git rev-parse HEAD` 取得已审查提交的完整 40 位 SHA，核对它与远端 `main` 一致。
 2. 在 [RiboTran CI and Release](https://github.com/codephage2020/RiboTran/actions/workflows/release.yml) 点 **Run workflow**。分支选 `main`，在 `revision` 粘贴完整 SHA，选择 `mode`。也可在已审查的仓库目录用下面的命令运行。
-3. 在运行摘要检查两台机器的结果。分支前进后请重新核对提交，再发起新任务。
+3. 在运行摘要核对双机结果及同一提交的[常规检查](https://github.com/codephage2020/RiboTran/actions/workflows/verify.yml)。公开仓库需同时通过网页与脚本、独立剪贴板、macOS 实机、Windows 实机四项检查。分支前进后请重新核对提交，再发起新任务。
 
 ```sh
 gh workflow run release.yml --repo codephage2020/RiboTran --ref main -f mode=ci -f revision="$(git rev-parse HEAD)"
@@ -135,6 +137,12 @@ Pages 来源为 GitHub Actions。`github-pages` 环境的分支规则允许 `mai
 - 机器需联网并登录运行账户。[运行器列表](https://github.com/codephage2020/RiboTran/settings/actions/runners) 中的 **Idle** 表示空闲。最近的测试包在 Mac 的 `~/Library/RiboTran-CI/artifacts/latest` 和 Windows 的 `%LOCALAPPDATA%\RiboTran-CI\artifacts\latest`。
 
 ### Windows 运行器排障
+
+普通账户的工作区测试运行[原生编辑控件替换与撤销](../crates/windows/tests/edit.rs)，剪贴板专项会显示 `ignored`。请单独核对同一提交的托管 Windows 作业。它必须输出 `Verified private clipboard paste, undo and restoration` 并成功退出。窗口站重名（183）后创建具名站被拒绝（5）时，保留普通账户的权限和剪贴板隔离。需要在独立测试机复验时运行以下命令，确认实际通过 1 项。
+
+```powershell
+cargo test --locked -p ribotran-windows --test clipboard -- --ignored --exact isolated_native_paste_undo_and_restore --nocapture
+```
 
 - **Offline，作业仍在排队**。在运行账户确认 `Runner.Listener` 已启动。用 `Resolve-DnsName` 检查 `github.com`、`api.github.com` 和 `raw.githubusercontent.com`，核对监听器日志中的服务主机及 HTTPS 连通性。使用代理时分别核对系统设置、进程环境和运行器 `.env`，确认代理端口可用。恢复连接后检查运行器是否上线。
 - **已接单，在 Set up runner 报 GitHub workflow unavailable**。[本地钩子](../scripts/runner-guard.cjs)依次从原始文件服务和 API 读取指定提交的工作流。Windows 钩子仅在设置 `HTTPS_PROXY` 时启用 Node 环境代理。核对运行账户的代理、`NO_PROXY` 和两条 HTTPS 路径。该提示合并了连接失败和 HTTP 错误，具体原因以本机诊断为准。

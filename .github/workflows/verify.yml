@@ -1,4 +1,4 @@
-name: Verify Pages and release scripts
+name: Verify Pages, release scripts and Windows clipboard
 on:
   push:
     branches: [main]
@@ -40,3 +40,28 @@ jobs:
       - run: node --check pages/main.js
       - run: for f in packaging/browser-extension/*.js; do node --check "$f"; done
       - run: python3 scripts/build-pages.py
+
+  clipboard:
+    name: Real paste and undo on a private Windows station
+    if: >-
+      github.repository_id == '1431741099' && github.ref == 'refs/heads/main' &&
+      github.actor_id == '39155160' && github.triggering_actor == 'codephage2020' &&
+      github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the isolated clipboard test to run and restore its original contents
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked -p ribotran-windows --test clipboard -- \
+            --ignored --exact isolated_native_paste_undo_and_restore --nocapture 2>&1 | tee "$log"
+          # A misspelled filter also exits zero. Require the end-of-test receipt.
+          grep -Fq 'Verified private clipboard paste, undo and restoration' "$log"
