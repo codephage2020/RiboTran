@@ -5,6 +5,93 @@ use objc2_core_foundation::CGRect;
 use objc2_vision::{VNImageRequestHandler, VNRecognizedText};
 use std::sync::atomic::AtomicBool;
 
+fn file_parts(s: &str) -> Option<(&str, &str)> {
+    let (stem, ext) = s.rsplit_once('.')?;
+    ((3..=90).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && (2..=6).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphabetic()))
+    .then_some((stem, ext))
+}
+
+pub(super) fn confirmed_file(line: &Line, crop: &Line, english: &[Line]) -> bool {
+    let Some(name) = crop.text.split_whitespace().last() else {
+        return false;
+    };
+    file_parts(name).is_some()
+        && english.iter().any(|other| {
+            other.bounds == line.bounds
+                && other.confidence >= 0.5
+                && other.text.split_whitespace().last() == Some(name)
+        })
+}
+
+// A short label and a filename sometimes arrive in one rectangle, with
+// Chinese strokes read as random ASCII before the filename.
+pub(super) fn labelled_file(text: &str) -> Option<(&str, &str)> {
+    let (label, file) = text.rsplit_once(' ')?;
+    if !label.is_ascii()
+        || label.len() > 18
+        || !label.bytes().any(|b| b.is_ascii_digit())
+        || !label.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    file_parts(file)
+}
+
+pub(super) fn check_file_labels(
+    handler: &VNImageRequestHandler,
+    lines: &mut [Line],
+    zh: &[Line],
+    cancel: &AtomicBool,
+) {
+    for line in lines
+        .iter_mut()
+        .filter(|l| labelled_file(&l.text).is_some())
+        .take(2)
+    {
+        let b = line.bounds;
+        let Some((stem, ext)) = labelled_file(&line.text) else {
+            continue;
+        };
+        let Some(prefix) = zh
+            .iter()
+            .find(|r| r.bounds == b)
+            .and_then(|r| r.text.split_whitespace().next())
+            .filter(|s| s.chars().count() >= 2 && s.chars().all(layout::han))
+        else {
+            continue;
+        };
+        let Ok(read) = read_lines(handler, Pass::Row(b), None, cancel) else {
+            continue;
+        };
+        let [label, file] = read.as_slice() else {
+            continue;
+        };
+        if label.text != prefix
+            || label.confidence < 0.9
+            || file.confidence < 0.9
+            || !file_parts(&file.text).is_some_and(|(s, e)| s == stem && e.len() == ext.len())
+        {
+            continue;
+        }
+        // Changing an extension requires confirmation at another crop size.
+        let mut larger = b;
+        larger.origin.x -= b.size.width * 0.03;
+        larger.size.width *= 1.06;
+        if let Ok(other) = read_lines(handler, Pass::Row(larger), None, cancel)
+            && let [a, b] = other.as_slice()
+            && a.text == label.text
+            && b.text == file.text
+        {
+            line.text = format!("{} {}", label.text, file.text);
+        }
+    }
+}
+
 fn suffix(text: &str) -> Option<&str> {
     if let Some((_, path)) = text.rsplit_once(' ')
         && path.is_ascii()
@@ -95,6 +182,25 @@ pub(super) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_isolate_a_name_with_a_distinct_ascii_label() {
+        assert_eq!(
+            labelled_file("8QN+ topic_54.csv"),
+            Some(("topic_54", "csv"))
+        );
+        for name in [
+            "3.45 USD",
+            "Report file.csv",
+            "作业 3 file.csv",
+            "5.37 memo.pdf",
+            "A4 tmp/img.png",
+            "Q3 40.50",
+            "Q3 test.c5v",
+        ] {
+            assert!(labelled_file(name).is_none());
+        }
+    }
 
     #[test]
     fn crop_excludes_the_chinese_context_and_uses_utf16_offsets() {

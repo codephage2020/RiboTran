@@ -212,10 +212,10 @@ impl AppState {
         if settings.recognize_service == ribotran_core::config::SYSTEM_OCR {
             crate::platform::ocr::warm_up();
         }
-        if settings.recognize_service == "rapid" {
-            // Warm existing weights only. Downloading requires an explicit action.
+        if settings.recognize_service == ribotran_core::config::DEFAULT_OCR {
+            // Parse the embedded weights off the UI thread.
             std::thread::spawn(|| {
-                let _ = ribotran_core::rapid::prepare(false);
+                let _ = ribotran_core::rapid::prepare();
             });
         }
         let check_record = store.load_check_record();

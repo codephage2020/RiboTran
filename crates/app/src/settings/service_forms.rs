@@ -12,6 +12,11 @@ pub(super) struct Preparation {
     pub(super) cancel: Arc<AtomicBool>,
 }
 
+/// Only external local runtimes need setup controls and an optional model check.
+pub(super) fn is_optional_model(def: &service::ServiceDefinition) -> bool {
+    def.ollama_model().is_some() || (def.kind == ServiceKind::Tts && def.id == "kokoro")
+}
+
 impl SettingsView {
     pub(super) fn service_inputs(cx: &mut Context<Self>) -> ServiceInputs {
         let mut service_inputs = ServiceInputs::new();
@@ -127,7 +132,7 @@ impl SettingsView {
                 entry.options.insert(field.key.to_string(), value);
             }
         }
-        if (definition.ollama_model().is_some() || definition.id == "kokoro")
+        if is_optional_model(definition)
             && let Err(err) = ribotran_core::local::validate(definition, &entry)
         {
             self.fail(err.explanation());
@@ -188,7 +193,6 @@ impl SettingsView {
         let ready = self.integrations.ready(def, settings);
         let label = match job {
             Some(j) if j.check_only => "检查中…".to_owned(),
-            Some(_) if def.id == "rapid" => "准备中…".to_owned(),
             Some(j) if j.cancel.load(Ordering::Relaxed) => "停止中…".to_owned(),
             Some(j) if j.downloaded_mb > 0 => format!("停止 · {} MB", j.downloaded_mb),
             Some(_) => "停止下载".to_owned(),
@@ -200,9 +204,7 @@ impl SettingsView {
         let disabled = self.integrations.checking
             || (job.is_none()
                 && (self.preparation.is_some() || self.is_service_dirty(def.kind, cx)))
-            || job.is_some_and(|j| {
-                j.check_only || def.id == "rapid" || j.cancel.load(Ordering::Relaxed)
-            });
+            || job.is_some_and(|j| j.check_only || j.cancel.load(Ordering::Relaxed));
         TextButton::new(
             if writing {
                 "writing-download"
@@ -253,18 +255,14 @@ impl SettingsView {
                 return;
             }
             let mut last = 0;
-            let result = if def.id == "rapid" {
-                ribotran_core::rapid::prepare(true)
-            } else {
-                ribotran_core::local::prepare_ollama(def, &entry, |bytes| {
-                    let mb = bytes / 1_000_000;
-                    if mb != last {
-                        last = mb;
-                        let _ = sender.try_send(Ok(Some(mb)));
-                    }
-                    !sender.is_closed() && !cancel.load(Ordering::Relaxed)
-                })
-            };
+            let result = ribotran_core::local::prepare_ollama(def, &entry, |bytes| {
+                let mb = bytes / 1_000_000;
+                if mb != last {
+                    last = mb;
+                    let _ = sender.try_send(Ok(Some(mb)));
+                }
+                !sender.is_closed() && !cancel.load(Ordering::Relaxed)
+            });
             let _ = sender.try_send(result.map(|_| None).map_err(|e| e.explanation()));
         });
         cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -324,6 +322,24 @@ fn save_service_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_controls_only_cover_optional_local_models() {
+        use ServiceKind::{Recognize, Translate, Tts};
+
+        for (kind, id, optional) in [
+            (Recognize, "rapid", false),
+            (Recognize, SYSTEM_OCR, false),
+            (Recognize, "qrcode", false),
+            (Recognize, "glm-ocr", true),
+            (Translate, "qwen3", true),
+            (Tts, "phonon", true),
+            (Tts, "kokoro", true),
+        ] {
+            let def = service::definition(kind, id).unwrap();
+            assert_eq!(is_optional_model(def), optional, "{id}");
+        }
+    }
 
     #[test]
     fn failed_service_save_keeps_the_active_options() {

@@ -1,5 +1,19 @@
 RiboTran
 
+RiboTran desktop includes the unmodified PP-OCRv6 Tiny detection model,
+recognition model and character dictionary from PaddleOCR, distributed by
+RapidAI in the RapidOCR model collection under the Apache License, Version 2.0.
+See the accompanying LICENSE file.
+
+https://www.modelscope.cn/models/RapidAI/RapidOCR
+https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_det
+https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec
+
+The following upstream files are bundled as det.onnx, rec.onnx and dict.txt.
+onnx/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx
+onnx/PP-OCRv6/rec/PP-OCRv6_rec_tiny.onnx
+paddle/PP-OCRv6/rec/PP-OCRv6_rec_tiny/ppocrv6_tiny_dict.txt
+
 The following license covers the bundled English-Chinese dictionary data.
 
 MIT License

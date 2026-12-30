@@ -1,6 +1,9 @@
 //! On-device text recognition with the Windows OCR engine (`Windows.Media.Ocr`).
 //! Images never leave the machine; no model service is involved.
 
+mod mixed;
+mod pixels;
+
 use std::path::Path;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,12 +79,11 @@ fn create_engine() -> Result<OcrEngine, OcrError> {
             let tag = language
                 .LanguageTag()
                 .map(|tag| tag.to_string())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
+                .unwrap_or_default();
             let Ok(engine) = OcrEngine::TryCreateFromLanguage(&language) else {
                 continue;
             };
-            if tag.starts_with("zh") {
+            if mixed::language_is(&tag, "zh") {
                 return Ok(engine);
             }
             fallback.get_or_insert(engine);
@@ -96,6 +98,25 @@ fn create_engine() -> Result<OcrEngine, OcrError> {
     Err(OcrError::Failed(
         "系统没有安装可用的 OCR 语言包（设置 → 时间和语言 → 语言 → 可选功能）".to_string(),
     ))
+}
+
+// Use an already installed English pack only alongside a Chinese recognizer.
+// Keep the user-profile fallback intact on systems with other languages.
+fn english_engine(primary: &OcrEngine) -> Option<OcrEngine> {
+    let tag = primary.RecognizerLanguage().ok()?.LanguageTag().ok()?;
+    if !mixed::language_is(&tag.to_string(), "zh") {
+        return None;
+    }
+    let languages = OcrEngine::AvailableRecognizerLanguages().ok()?;
+    (0..languages.Size().ok()?).find_map(|i| {
+        let language = languages.GetAt(i).ok()?;
+        let tag = language.LanguageTag().ok()?;
+        if mixed::language_is(&tag.to_string(), "en") {
+            OcrEngine::TryCreateFromLanguage(&language).ok()
+        } else {
+            None
+        }
+    })
 }
 
 pub fn recognize_text(path: &Path) -> Result<String, OcrError> {
@@ -153,6 +174,7 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
     let bytes_needed = validate_image_dimensions(width, height, limit)?;
     check_active(cancel)?;
 
+    let has_alpha = decoder.color_type().has_alpha();
     let mut bgra = image::DynamicImage::from_decoder(decoder)
         .map_err(|_| OcrError::Unreadable)?
         .into_rgba8()
@@ -160,12 +182,7 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
     if bgra.len() != bytes_needed {
         return Err(OcrError::Unreadable);
     }
-    for chunk in bgra.chunks_mut(1024 * 1024) {
-        check_active(cancel)?;
-        for pixel in chunk.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
+    pixels::prepare(&mut bgra, has_alpha, cancel)?;
 
     check_active(cancel)?;
     let failed = |error: windows::core::Error| OcrError::Failed(error.to_string());
@@ -186,8 +203,42 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
 
     check_active(cancel)?;
     let engine = create_engine()?;
+    let text = match read_page(&engine, &bitmap, cancel)? {
+        Page::Native(text) => text,
+        Page::Regions(mut regions, angle) => {
+            mixed::refine(&mut regions, cancel, || {
+                let Some(english) = english_engine(&engine) else {
+                    return Ok(None);
+                };
+                let Page::Regions(page, other_angle) = read_page(&english, &bitmap, cancel)? else {
+                    return Ok(None);
+                };
+                Ok(
+                    mixed::same_coordinates(angle, other_angle, width, height, &page)
+                        .then_some(page),
+                )
+            })?;
+            drop(bitmap);
+            ribotran_ocr_layout::render(regions)
+        }
+    };
     check_active(cancel)?;
-    let operation = engine.RecognizeAsync(&bitmap).map_err(failed)?;
+    Ok(text)
+}
+
+enum Page {
+    Regions(Vec<Region>, f64),
+    Native(String),
+}
+
+fn read_page(
+    engine: &OcrEngine,
+    bitmap: &SoftwareBitmap,
+    cancel: &AtomicBool,
+) -> Result<Page, OcrError> {
+    check_active(cancel)?;
+    let failed = |error: windows::core::Error| OcrError::Failed(error.to_string());
+    let operation = engine.RecognizeAsync(bitmap).map_err(failed)?;
     let (signal, done) = mpsc::channel();
     operation
         .SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
@@ -201,12 +252,14 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
     })?;
     let result = operation.GetResults().map_err(failed)?;
     drop(operation);
-    drop(bitmap);
     check_active(cancel)?;
     // OcrResult.Text concatenates lines with spaces, losing paragraph boundaries.
     let lines = result.Lines().map_err(failed)?;
-    // WinRT supplies all word boxes in one deskewed coordinate space.
-    // Rotation is only needed to overlay them on the original bitmap.
+    // Each recognizer reports its own deskewed word coordinates.
+    let angle = result
+        .TextAngle()
+        .and_then(|value| value.Value())
+        .unwrap_or(0.);
     let mut regions = Some(Vec::new());
     let mut native = Vec::new();
     for index in 0..lines.Size().map_err(failed)? {
@@ -223,16 +276,16 @@ pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<
         native.push(text);
     }
     check_active(cancel)?;
-    let text = match regions {
-        Some(page) => ribotran_ocr_layout::render(page),
-        None => native
-            .iter()
-            .map(|line| clean_line(line.trim()))
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
-    check_active(cancel)?;
-    Ok(text)
+    Ok(match regions {
+        Some(page) => Page::Regions(page, angle),
+        None => Page::Native(
+            native
+                .iter()
+                .map(|line| clean_line(line.trim()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    })
 }
 
 fn native_line_regions(line: &OcrLine, text: &str, cancel: &AtomicBool) -> Option<Vec<Region>> {

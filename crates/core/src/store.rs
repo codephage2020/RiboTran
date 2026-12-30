@@ -149,6 +149,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_new_profiles_switch_to_the_bundled_ocr_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("config.json"));
+        assert_eq!(store.load().unwrap().recognize_service, "rapid");
+        assert!(!store.exists());
+        for (json, expected) in [
+            ("{}", "system"),
+            (r#"{"recognize_service":"system"}"#, "system"),
+            (r#"{"recognize_service":"qrcode"}"#, "qrcode"),
+            (r#"{"recognize_service":"rapid"}"#, "rapid"),
+            (r#"{"recognize_service":"baidu"}"#, "baidu"),
+        ] {
+            fs::write(store.path(), json).unwrap();
+            let settings = store.load().unwrap();
+            assert_eq!(settings.recognize_service, expected);
+            assert_eq!(fs::read_to_string(store.path()).unwrap(), json);
+            store.save(&settings).unwrap();
+            assert_eq!(store.load().unwrap().recognize_service, expected);
+        }
+    }
+
+    #[test]
     fn loading_a_directory_suggests_selecting_a_json_file() {
         let dir = tempfile::tempdir().unwrap();
         let error = Store::at(dir.path()).load().unwrap_err();

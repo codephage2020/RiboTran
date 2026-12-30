@@ -1,27 +1,29 @@
 # 整页 OCR 验收
 
-在仓库根目录使用 Node.js 22 或 24。每张图片都通过打包程序的 `ocr --local-only --service system` 识别。脚本为整组测试创建临时配置，结束后清理。以下命令中的应用路径可改成待验收的本机可执行文件。
+在仓库根目录使用 Node.js 22 或 24。`--compare` 通过打包程序识别同一组图片两次。第一轮使用全新的临时配置，先从服务列表确认默认选中内置 Rapid OCR，再执行 `ocr --local-only`。第二轮显式选择 `--service system`，在 Mac 上测 Vision，在 Windows 上测 Windows.Media.Ocr。各轮独立创建并清理临时配置。应用路径可替换为待验收的本机可执行文件。
 
 ```sh
 node --test scripts/test-ocr.cjs
-node scripts/ocr-benchmark.cjs --app build/RiboTran.app/Contents/MacOS/ribotran --output build/ocr-run
+node scripts/ocr-benchmark.cjs --app build/RiboTran.app/Contents/MacOS/ribotran --compare --output build/ocr-run
 ```
 
 ```powershell
-node scripts/ocr-benchmark.cjs --app .\ribotran.exe --output build\ocr-win-run
+node scripts/ocr-benchmark.cjs --app .\ribotran.exe --compare --output build\ocr-win-run
 ```
 
-每次选择新的空输出目录。每页保存参考文本、原始输出和评分，汇总写入 `summary.json`。Windows 和 macOS 各自用系统引擎实测。模型、系统版本、语言包和首次运行的等待时间都会影响结果。单页耗时包含独立进程启动。
+每次选择新的空输出目录。`default/` 和 `system/` 中各有一份 `summary.json` 及每页参考文本、原始输出和评分。汇总错误率用总编辑次数除以总参考长度。单页耗时包含独立进程启动，系统版本、语言包和首次运行的等待时间都会影响结果。要单测一个引擎，可将 `--compare` 换成 `--service default`、`--service rapid` 或 `--service system`。
 
 ## 样本
 
-16 页含 462 行参考文本、12,384 个去空白后的字符、468 个顺序锚点和 290 个关键字段或字段组。相同内容的画质和主题变体分开计分。结果用于检查这些页面上的回归，无法推算日常截图的整体正确率。
+19 页含 593 行参考文本、15,679 个去空白后的字符、584 个顺序锚点和 397 个关键字段或字段组。相同内容的画质和主题变体分开计分。结果用于检查这些页面上的回归，无法推算日常截图的整体正确率。
 
 | 页面 | 主要检查项 |
 | --- | --- |
 | `journal-columns`、`museum-programme` | 双栏文章、三栏日程、跨栏标题、题注和页脚 |
 | `ferry-log` | 双语双栏交接记录与七列表格相邻，检查班次、时间、乘客数和百分比 |
 | `invoice-table` | 五列、表头和 14 个商品，逐格核对编码、数量、单价和金额 |
+| `subtitle-sheet` | 20 行五列表格，逐格核对时间码、时长、说话人和中英字幕 |
+| `bird-notes`、`workshop-handout` | 压缩的双语观察记录、英文正文和中文侧栏，核对物种、时间、尺寸和文件名 |
 | `long-scroll`、`chinese-report` | 5,150 像素长图的 16 段行程、密集中文、连续段落和数字 |
 | `technical-guide`、`dark-terminal` | 真实接口文档节选、代码、错误日志、路径和大小写 |
 | `mobile-chat`、`mail-*` | 中英对话，同一封邮件的原图、低分辨率压缩图和倾斜图 |
@@ -29,14 +31,18 @@ node scripts/ocr-benchmark.cjs --app .\ribotran.exe --output build\ocr-win-run
 
 四张界面图直接引用 [pages](../../pages) 的截图，文字按画面人工转录，排除纯图标。其余图片由离屏排版生成，真值取自排版前的文字。行程、账单等均使用虚构数据。界面按功能区阅读，文章按栏从左到右，表格按行从上到下。加入回归组的样本均视作开发者已知内容。
 
+默认引擎另有三张[分片压力样本](../ocr-stress)，由 `cargo test --locked -p ribotran-core --test rapid_pages` 独立运行。8,000 像素高的暗底票据逐行核对表头与 176 行商品的编号、描述、数量和金额，保留制表符与负号。两张宽 16,384 像素的中英文长图逐字检查跨分片的标点、词间空格和行数。三张图及对应的排版原文单独存放，成绩与 19 页双引擎对照分开统计。
+
 ## 判定规则
 
 - `CER` 是按 Unicode 码点计算的最少插入、删除、替换次数除以参考长度。两端都做 NFKC 归一化，移除空白，保留大小写和标点。另列保留空白的 `strict`，用于检查换行和空格。
 - `order` 计算按原顺序、不重叠匹配到的最多锚点数。每个锚点在参考文本中唯一。报告另列缺失、重复及顺序颠倒的锚点。
 - `critical` 逐个核对关键值或整组字段，检查词和数字边界、正负号、小数和货币。重复值按出现次数计数。
-- 含制表符的参考行逐行逐格核对。格内忽略空白，空单元格保留。额外或缺少的行列、错位和数字跨列都会失败。两张表合计 25 行、145 格，包含表头。
+- 含制表符的参考行逐行逐格核对。格内忽略空白，空单元格保留。额外或缺少的行列、错位和数字跨列都会失败。三张表合计 45 行、245 格，包含表头。
 - 每页同时满足 JSON 内 `limits` 的错误率、阅读顺序和关键字段要求。多栏文章和调度表 CER 上限 2.5%，其余正文 3%，带图标的界面 12%。顺序命中率下限分别为正文 95%、界面 94%。关键字段要求 100%，制表符表格要求整表匹配。
 
-默认验收对缺少门槛、空结果、进程失败和超时均返回非零退出码。首次测量新页面时可以使用 `--fixtures 仓库内的目录 --measure`。该模式保留差异，空结果和进程故障仍会失败。`--diagnostics` 会将文本写到日志，仅供仓库内置的公开图片使用。
+`--compare` 要求默认 Rapid 每页均为 `PASS`。系统 OCR 使用相同的逐页标准，准确度未达标时保留 `FAIL`、原文和差异，单列成绩并发出警告。任一引擎缺页、缺少门槛、返回空内容、进程失败、超时或输出无效均阻断验收。单独运行某一引擎时，任一页未通过即返回非零退出码。
+
+首次测量新页面时可以使用 `--fixtures 仓库内的目录 --measure`。该模式保留差异，空结果和进程故障仍会失败。`--diagnostics` 会将文本写到日志，仅供仓库内置的公开图片使用。
 
 添加新测试时先固定图片和真值，再运行识别。图像路径相对仓库根目录，JSON 的 `lines`、`anchors`、`critical` 依次记录参考行、有序锚点和关键字段。用独立的新页面复核修改效果，单独保留首次结果。

@@ -402,14 +402,7 @@ impl Tool {
                 if let Some(credentials) = credentials {
                     credentials.ensure_current()?;
                 }
-                let data = ocr(
-                    &settings,
-                    &image,
-                    translate,
-                    field("to"),
-                    local_only,
-                    credentials,
-                )?;
+                let data = ocr(&settings, &image, translate, field("to"), credentials)?;
                 Ok(Output::Data(json!(data)))
             }
             Self::Tts => {
@@ -633,7 +626,7 @@ fn decode_image(encoded: &str) -> Result<Vec<u8>, String> {
         || width.max(height) > 16384
         || u64::from(width) * u64::from(height) > 24_000_000
     {
-        return Err("图片过大或尺寸无效，请缩小到 2400 万像素以内。".into());
+        return Err("图片尺寸无效，请将长边限制在 16,384 像素以内，总计最多 2400 万像素。".into());
     }
     Ok(bytes)
 }
@@ -652,9 +645,6 @@ pub fn recognize_image(
         .ok_or("请在设置中选择识别服务。")?;
     if !settings.permits_service(ServiceKind::Recognize, def.id) {
         return Err("仅限本机处理，请选择本机识别服务。".into());
-    }
-    if settings.local_only && def.id == "rapid" {
-        ribotran_core::rapid::prepare(false).map_err(|e| e.explanation())?;
     }
     let mut entry = settings.service_entry(ServiceKind::Recognize, def.id);
     let lang = Lang::from_name(&settings.request_languages().0).unwrap_or(Lang::ZhCn);
@@ -699,7 +689,6 @@ fn ocr(
     image: &[u8],
     translate: bool,
     to: Option<&str>,
-    local_only: bool,
     credentials: Option<&HttpCredentials>,
 ) -> Result<String, String> {
     let secrets = service_secrets(
@@ -708,9 +697,6 @@ fn ocr(
         &settings.recognize_service,
         credentials,
     )?;
-    if local_only && !settings.local_only && settings.recognize_service == "rapid" {
-        ribotran_core::rapid::prepare(false).map_err(|e| e.explanation())?;
-    }
     let result = recognize_image(settings, &secrets, image, to, &request_cancel(credentials))?;
     if let Some(credentials) = credentials {
         credentials.ensure_current()?;
@@ -1174,7 +1160,7 @@ mod tests {
                 .is_err_and(|message| message.contains("已停止"))
         );
         let changed = |message: String| message.contains("已更改");
-        assert!(ocr(&settings, b"image", true, Some("zh"), true, current).is_err_and(changed));
+        assert!(ocr(&settings, b"image", true, Some("zh"), current).is_err_and(changed));
         assert!(synthesize(&settings, "hello", Some("en"), current).is_err_and(changed));
         assert!(
             service_translate(&settings, "hello", Lang::En, Lang::ZhCn, current)

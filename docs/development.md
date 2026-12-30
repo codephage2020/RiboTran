@@ -25,7 +25,7 @@ open build/RiboTran.app
 开发时，`cargo run --locked -p ribotran` 可直接运行主程序。要调试完整应用包，用 `scripts/build-app.sh debug`。打包脚本编译截图辅助程序 RiboCapture 和朗读辅助程序 RiboSpeech。SDK 含有 Foundation Models 时也会编译 RiboReading。本机 AI 还需要 macOS 26 或以上版本和可用的系统模型。
 
 - **着色器** GPUI 启用了 `runtime_shaders`，构建时可省去单独的 Metal Toolchain。
-- **OCR** 使用系统 OCR 时，应用会在后台用内置中英样图预热 Vision。要在签名后立即验证本机识别，运行 `RIBOTRAN_PREPARE_OCR=1 scripts/build-app.sh`。首次准备最多等待四分钟。
+- **OCR** 新安装默认在后台初始化内置 Rapid OCR。三个模型资源随程序编译，启动时校验内容，首次加载时短暂写入独立临时目录。来源和许可见 [NOTICE](../NOTICE)。选择系统 OCR 时，应用会用内置中英样图预热 Vision。要在签名后立即验证 Vision，运行 `RIBOTRAN_PREPARE_OCR=1 scripts/build-app.sh`。首次准备最多等待四分钟。
 - **开发签名** 在本机保留原有的 `RiboTran Development` 签名身份。首次创建可参考 [Apple 钥匙串证书助理](https://support.apple.com/zh-cn/guide/keychain-access/kyca8916/mac)。构建脚本优先使用这份身份。替换使用证书签名的应用前，脚本会用旧版的[指定要求](https://developer.apple.com/library/archive/technotes/tn2206/_index.html)校验新包。签名或校验失败时保留旧包。macOS 对自签开发包还可能按可执行文件的代码目录哈希（CDHash）检查钥匙串访问权限。即使证书相同，重编译后也可能需要用户再次在系统窗口授权。请保留原有钥匙串条目。
 - **隔离测试** `RIBOTRAN_CODESIGN_IDENTITY` 优先于自动选择。临时签名随二进制变化，可能触发钥匙串、辅助功能和屏幕录制的重新授权。CI 预览、正式发布和日常开发各用独立目录。首次构建缺少开发证书时，脚本会提示临时签名的影响。公开分发需要 [Developer ID 签名及公证](releasing.md#一次性签名准备)。
 - **升级兼容性** 保持包标识、钥匙串服务名和账户名稳定。读取旧版服务凭据时，仅在分类型的账户缺失时查询旧名称。读取被拒绝时保留原条目和配置。模型密钥、服务字段、开放服务访问令牌分别记录读取结果。
@@ -56,7 +56,7 @@ cargo build --locked -p ribotran
 
 ## 整页 OCR 验收
 
-两端通过 Node.js 调用打包程序的本机 OCR。运行 `node --test scripts/test-ocr.cjs` 可单独验证评分规则。[样本说明](../tests/ocr/README.md)列出了测试命令、参考文本来源、阅读顺序和表格要求。Windows 便携包测试优先使用自托管运行器附带的 Node.js，也可以使用 PATH 中的 `node.exe`。
+两端通过 Node.js 调用打包程序，对同一组页面分别检查全新配置的 Rapid OCR 和可选的系统 OCR。运行 `node --test scripts/test-ocr.cjs` 可单独验证评分规则。[样本说明](../tests/ocr/README.md)列出了测试命令、参考文本来源、阅读顺序和表格要求。Windows 便携包测试优先使用自托管运行器附带的 Node.js，也可以使用 PATH 中的 `node.exe`。
 
 ## 代码结构
 

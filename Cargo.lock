@@ -5418,6 +5418,7 @@ dependencies = [
  "markdown",
  "md-5",
  "pdf-extract",
+ "png 0.18.1",
  "qrcodegen",
  "regex",
  "ribotran-ocr-layout",

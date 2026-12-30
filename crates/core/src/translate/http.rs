@@ -151,17 +151,6 @@ pub(crate) fn send(request: &HttpRequest) -> Result<String, ServiceError> {
     Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Model mirrors can redirect static downloads to a CDN. Only issue a
-/// plain GET, without user payloads or authentication headers.
-pub(crate) fn download_model(url: &str, timeout: Duration) -> Result<Vec<u8>, ServiceError> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    send_bytes(&HttpRequest::get(url), &agent)
-}
-
 fn send_bytes(request: &HttpRequest, agent: &ureq::Agent) -> Result<Vec<u8>, ServiceError> {
     let redactor = request.redactor();
     for (name, value) in &request.headers {

@@ -24,7 +24,7 @@ use crate::service::{ServiceDefinition, ServiceEntry, ServiceKind};
 pub(crate) use google::{lingva_base, lingva_response};
 pub(crate) use http::{
     HttpRequest, JsonRequests, REDIRECT_MESSAGE, SERVICE_CONCURRENCY, check_active, content_agent,
-    download_model, percent_encode, send, translation_endpoint, validate_endpoint,
+    percent_encode, send, translation_endpoint, validate_endpoint,
 };
 pub(crate) use signed::{hmac_sha256, random_id, tencent_request, volcengine_signed};
 

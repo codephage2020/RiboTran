@@ -1574,7 +1574,7 @@ mod tests {
         };
         let image = Tool::OcrTranslate.local_example(&settings);
         assert_eq!(image["translate_service"], "translategemma");
-        assert_eq!(image["service"], "system");
+        assert_eq!(image["service"], "rapid");
         assert_eq!(
             Tool::Rewrite.local_example(&settings)["service"],
             "qwen3-small"
@@ -1589,6 +1589,11 @@ mod tests {
         assert_eq!(speech["service"], "phonon");
         assert_eq!(speech["lang"], "en");
         settings.recognize_service = "system".into();
+        for tool in [Tool::Ocr, Tool::OcrTranslate] {
+            assert_eq!(tool.local_example(&settings)["service"], "system");
+            assert_eq!(tool.example()["service"], "rapid");
+        }
+        settings.recognize_service = "rapid".into();
         settings.tts_service = "system".into();
         settings.translate_service = "google".into();
         let example = Tool::Translate.local_example(&settings);

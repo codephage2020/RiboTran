@@ -20,7 +20,9 @@ HTTP、CLI 和已连接的 MCP 每次调用都读取已保存的设置。省略 
 
 ### 默认值与权限
 
-新配置使用内置英汉词典 `ecdict`、系统 OCR 和系统朗读。整句、批量和文档翻译共用默认翻译引擎，初始为「大模型」。系统 AI 可用且自选模型配置尚未完成时，可使用系统 AI。写作初始为「自动」，服务清单中的 `writing[].default` 标记写作动作的默认服务，`assistant_default` 标记解读、改写和回复的默认服务。系统拒绝读取凭据时，可在「我的服务」重试对应项。
+新安装默认使用内置英汉词典 `ecdict`、内置 Rapid OCR `rapid` 和系统朗读。升级保留已选的识别服务。旧配置缺少识别设置或服务 ID 已失效时，继续使用系统 OCR `system`。在「翻译 → 截图」可切换识别服务。手动移除当前使用的自选识别服务后，默认切回 Rapid OCR。
+
+整句、批量和文档翻译共用默认翻译引擎，初始为「大模型」。系统 AI 可用且自选模型配置尚未完成时，可使用系统 AI。写作初始为「自动」，服务清单中的 `writing[].default` 标记写作动作的默认服务，`assistant_default` 标记解读、改写和回复的默认服务。系统拒绝读取凭据时，可在「我的服务」重试对应项。
 
 **「设置 → 触发 → 仅限本机处理」优先于客户端选项。** 此开关初始关闭。开启后，内容处理限于本机，局域网共享和 HTTP 生词本写入会关闭。调用方只能收紧处理范围。已提交的请求可能仍在处理。
 
@@ -204,13 +206,14 @@ ribotran mcp --allow-remote --allow-collection   # 同时允许写入生词本
 
 ## 命令行
 
-`ribotran` 可从参数或 UTF-8 标准输入读取文字。`--json` 直接输出结果，例如单条翻译返回含 `text` 的对象，批量翻译返回字符串数组。`ocr` 默认跟随桌面截图识别设置，`--service system` 固定使用系统 OCR。`tts` 和 `document` 的 `--out` 需指定新文件名。命令行的 `services` 是只读调用，`can_collect` 始终为 `false`。写入需单独使用 `collect` 并明确传入 `--save`。
+`ribotran` 可从参数或 UTF-8 标准输入读取文字。`--json` 直接输出结果，例如单条翻译返回含 `text` 的对象，批量翻译返回字符串数组。`ocr` 默认跟随桌面截图识别设置。单次识别可加 `--service rapid` 使用内置 Rapid OCR，或加 `--service system` 使用系统 OCR。`tts` 和 `document` 的 `--out` 需指定新文件名。命令行的 `services` 是只读调用，`can_collect` 始终为 `false`。写入需单独使用 `collect` 并明确传入 `--save`。
 
 `ribotran --json skill` 返回 `name`、`markdown` 和 `configured_http`。后者只包含本机地址 `base_url` 和保护开关 `auth_required`。服务关闭或配置不可读时，该字段为 `null`。地址来自已保存的设置，调用前请用 `GET /` 核对在线状态。
 
 ```sh
 ribotran skill
 ribotran --json lookup --service ecdict --local-only apple
+ribotran --json ocr note.png --service rapid --local-only
 ribotran --json services --local-only --check
 ribotran --json reply --source 'Does Friday at noon work for you?' --to en --local-only accept
 ```
@@ -223,7 +226,6 @@ ribotran --json translate --to zh --local-only 'Good morning.'
 ribotran --json batch --to zh --local-only '["Good morning.","See you soon."]'
 printf 'Good morning.\n' | ribotran --json translate --service translategemma --to zh --local-only
 ribotran --json action --action proofread --local-only 'please send the report'
-ribotran --json ocr note.png --local-only
 ribotran --json tts --lang en --local-only --out speech.wav 'Good evening.'
 ribotran --json document notes.md --out notes-zh.md --to zh --local-only
 ```
@@ -234,14 +236,16 @@ ribotran --json document notes.md --out notes-zh.md --to zh --local-only
 
 ## 本机模型
 
-桌面端在翻译、动作和朗读详情页显示准备状态。「开放服务 → 接入与权限 → 检查可选模型」可以集中检查安装结果、端口和当前声线。仅本机处理时，使用 Rapid OCR 前请先下载模型。
+Rapid OCR 随应用安装，首次识别即可离线完成。运行 `ribotran --json services --local-only --check`，查看 `ocr` 中 `id` 为 `rapid` 的项目。`ready` 表示内置模型文件是否就绪，`default` 表示当前是否选用该服务。
+
+桌面端在翻译、动作和朗读详情页显示可选模型的准备状态。「开放服务 → 接入与权限 → 检查可选模型」可以集中检查安装结果、端口和当前声线。
 
 | 模型 | 用途 | 运行方式 | 体积与说明 |
 | --- | --- | --- | --- |
 | Qwen3 1.7B | 日常翻译、语境解读、写作 | 本机 Ollama `qwen3:1.7b` | 约 1.4 GB，综合能力较完整 |
 | Qwen3 0.6B | 短句翻译、校对和快速动作 | 本机 Ollama `qwen3:0.6b` | 约 523 MB，时间与否定语气建议复核 |
 | TranslateGemma 4B | 专用翻译 | 本机 Ollama `translategemma:4b` | 约 3.3 GB |
-| Rapid OCR | 截图与图片文字识别 | 应用内置推理与 PP-OCRv6 Tiny | 首次使用由用户下载约 6 MB 模型 |
+| Rapid OCR | 截图与图片文字识别 | 应用内置推理与 PP-OCRv6 Tiny | 随应用安装，离线可用 |
 | GLM-OCR | 复杂版面文字识别 | 本机 Ollama `glm-ocr:q8_0` | 约 1.8 GB |
 | Kokoro 82M | 多语语音合成 | 本机 Kokoro-FastAPI | 默认端口 `8880`，可选声线与 `0.5–2` 语速 |
 | Phonon 31M | 英文语音合成 | 本机 Ollama `phonon` | 约 113 MB，支持默认、Zoey、Easton 声线 |

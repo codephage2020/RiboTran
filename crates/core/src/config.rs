@@ -22,6 +22,8 @@ pub const MODEL_SERVICE: &str = "model";
 pub const OFFLINE_DICTIONARY: &str = "ecdict";
 /// The built-in system OCR engine.
 pub const SYSTEM_OCR: &str = "system";
+/// New installations can recognize text offline without an OS language pack.
+pub const DEFAULT_OCR: &str = "rapid";
 
 pub const DEFAULT_TRANSLATION_PROMPT: &str = "Translate the user-provided text into the target language specified by the application. \
      Preserve meaning, tone, and terminology. Return only the translated text.";
@@ -740,6 +742,7 @@ fn default_translate_service() -> String {
     MODEL_SERVICE.to_string()
 }
 fn default_recognize_service() -> String {
+    // A saved profile from before engine selection used the system engine.
     SYSTEM_OCR.to_string()
 }
 fn default_tts_service() -> String {
@@ -771,7 +774,7 @@ impl Default for Settings {
             translate_service: default_translate_service(),
             dictionary_service: OFFLINE_DICTIONARY.into(),
             parallel_translation: false,
-            recognize_service: default_recognize_service(),
+            recognize_service: DEFAULT_OCR.to_string(),
             tts_service: default_tts_service(),
             collection_service: String::new(),
             clipboard_monitor: false,
@@ -989,7 +992,7 @@ impl Settings {
                 }
                 ServiceKind::Recognize => {
                     if self.recognize_service == id {
-                        self.recognize_service = SYSTEM_OCR.to_string();
+                        self.recognize_service = DEFAULT_OCR.to_string();
                     }
                 }
                 ServiceKind::Tts => {

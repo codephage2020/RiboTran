@@ -204,6 +204,106 @@ fn closely_spaced_tails_in_a_longer_column_stay_with_their_text() {
 }
 
 #[test]
+fn independently_wrapped_narrow_notes_stay_after_the_article_and_before_the_footer() {
+    for (article, note) in [
+        (
+            "A continuous passage spanning several lines",
+            "试做时请保留底稿。",
+        ),
+        ("这是一段带有解释和例子的连续长文。", "Set aside."),
+    ] {
+        let mut page = vec![region(0., 0., 165., "Chapter heading")];
+        for i in 0..14 {
+            page.push(region(
+                i as f64 * 0.3,
+                30. + i as f64 * 13.,
+                150.,
+                format!("{article} {i}"),
+            ));
+        }
+        for i in 0..10 {
+            let text = if i % 5 == 0 { "Notes" } else { note };
+            page.push(region(
+                198. + i as f64 * 0.3,
+                43. + i as f64 * 16.,
+                55.,
+                format!("{text} {i}"),
+            ));
+        }
+        page.extend([
+            region(0., 229., 60., "Appendix"),
+            region(0., 245., 72., "First field"),
+            region(102., 245., 62., "Second field"),
+            region(0., 262., 250., "A full-width reference"),
+        ]);
+        let expected = page
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(page, &expected);
+    }
+}
+
+#[test]
+fn successive_passages_with_only_two_shared_lines_stay_in_vertical_order() {
+    let mut page = Vec::new();
+    for i in 0..10 {
+        page.push(region(
+            0.,
+            i as f64 * 14.,
+            145.,
+            format!("A full length sentence {i}"),
+        ));
+        page.push(region(
+            198.,
+            (i + 8) as f64 * 14.,
+            59.,
+            format!("Second part {i}"),
+        ));
+    }
+    page.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.left.total_cmp(&b.left)));
+    let order = page
+        .iter()
+        .map(|r| r.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    check(page, &order);
+}
+
+#[test]
+fn timestamps_aligned_fields_and_drifting_labels_stay_with_their_rows() {
+    for (offset, label, drift) in [
+        (0., "Reviewed", 0.),
+        (6., "12:20:15", 0.),
+        (6., "Long label", 5.),
+    ] {
+        let mut page = Vec::new();
+        for i in 0..12 {
+            page.push(region(
+                0.,
+                i as f64 * 14.,
+                143.,
+                format!("A report for this date {i}"),
+            ));
+            page.push(region(
+                195. + i as f64 * drift,
+                i as f64 * 14. + if i < 6 { 0. } else { offset },
+                56.,
+                format!("{label} {i}"),
+            ));
+        }
+        page.sort_by(|a, b| a.top.total_cmp(&b.top));
+        let expected = page
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(page, &expected);
+    }
+}
+
+#[test]
 fn sparse_long_lines_keep_their_row_order() {
     let (boxes, _) = columns(0., 0., 30.);
     let lines = (0..5)
@@ -615,4 +715,158 @@ fn a_large_sparse_page_keeps_every_region_once() {
         ));
     }
     check(boxes, &expected.join("\n"));
+}
+
+fn pairs(values: &[(&str, &str)]) -> Vec<Region> {
+    values
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(a, b))| {
+            let y = i as f64 * 20.;
+            [
+                region((i % 2) as f64, y, if i == 0 { 35. } else { 95. }, a),
+                region(135. + (i % 3) as f64, y + (i % 2) as f64, 55., b),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn aligned_two_column_records_preserve_headers_and_surrounding_text() {
+    for values in [
+        [
+            ("Command", "Keys"),
+            ("Add a folder", "Alt+N"),
+            ("Move up", "Alt + Up"),
+            ("移除草稿", "Shift+Alt+Del"),
+        ],
+        [
+            ("批次", "状态"),
+            ("BX-15", "在途"),
+            ("RX-06", "入库"),
+            ("DB-12", "待查"),
+        ],
+        [
+            ("Product", "Price"),
+            ("Red ink", "£12.50"),
+            ("Pen case", "£6.90"),
+            ("Paper", "£0.45"),
+        ],
+    ] {
+        let mut page = pairs(&values);
+        page.extend([
+            region(0., -25., 230., "Overview"),
+            region(0., 80., 90., "Next"),
+            region(135., 81., 40., "Topic"),
+            region(0., 98., 250., "Further information"),
+        ]);
+        let rows = values
+            .iter()
+            .map(|(a, b)| format!("{a}\t{b}"))
+            .collect::<Vec<_>>();
+        check(
+            page,
+            &format!(
+                "Overview\n{}\nNext\nTopic\nFurther information",
+                rows.join("\n")
+            ),
+        );
+    }
+}
+
+#[test]
+fn paired_labels_glosses_chat_and_unheaded_lists_keep_independent_lines() {
+    for values in [
+        [
+            ("Name", "State"),
+            ("Preview", "On"),
+            ("Clipboard", "Off"),
+            ("Reading", "On"),
+        ],
+        [
+            ("Word", "Usage"),
+            ("open", "noun/verb"),
+            ("light", "noun/adj"),
+            ("clean", "verb/adj"),
+        ],
+        [
+            ("Term", "Meaning"),
+            ("instant", "short-lived"),
+            ("quiet", "low-noise"),
+            ("clear", "well-defined"),
+        ],
+        [
+            ("Chat", "Time"),
+            ("Hello", "12:33"),
+            ("Meet soon", "13:45"),
+            ("Sure", "14:00"),
+        ],
+        [
+            ("View", "Shift+V"),
+            ("Undo", "Shift+U"),
+            ("Find", "Shift+F"),
+            ("Copy", "Shift+C"),
+        ],
+        [
+            ("Title", "Action"),
+            ("Audio", "A+B"),
+            ("Formats", "A+B"),
+            ("Text", "A+B"),
+        ],
+        [("Notes", "Field"), ("A", "A+B"), ("B", "B-C"), ("C", "C/D")],
+        [
+            ("Section", "Total"),
+            ("First", "+"),
+            ("Second", "++"),
+            ("Third", "+++"),
+        ],
+    ] {
+        let expected = values
+            .iter()
+            .flat_map(|&(a, b)| [a, b])
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(pairs(&values), &expected);
+    }
+}
+
+#[test]
+fn sparse_drifting_or_broken_pairs_do_not_start_a_table() {
+    let values = [
+        ("Room", "Code"),
+        ("Oak", "R-12"),
+        ("Elm", "R-16"),
+        ("Ash", "R-17"),
+    ];
+    for mode in 0..5 {
+        let mut page = pairs(&values);
+        match mode {
+            0 => page.truncate(6),
+            1 => {
+                for r in &mut page {
+                    r.top *= 2.;
+                    r.bottom = r.top + 10.;
+                }
+            }
+            2 => {
+                page[5].left += 21.;
+                page[5].right += 21.;
+            }
+            3 => {
+                page[4].right = page[5].left - 2.;
+            }
+            _ => {
+                for r in &mut page[4..6] {
+                    r.top += 7.;
+                    r.bottom += 7.;
+                }
+            }
+        }
+        let expected = page
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(page, &expected);
+    }
 }

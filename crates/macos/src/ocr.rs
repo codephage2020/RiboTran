@@ -1,6 +1,8 @@
 //! On-device text recognition with Vision. Images never leave the Mac.
 
 mod cells;
+mod detail;
+mod inline;
 mod labels;
 mod layout;
 mod scroll;
@@ -130,11 +132,18 @@ fn recognize(
     // characters as Latin noise. Require two unchanged words as evidence.
     let table = cells::likely_table(&lines);
     let bilingual = lines.iter().any(|l| l.text.chars().any(layout::han))
-        && lines.iter().any(Line::check_language);
-    if (table || bilingual)
+        && lines
+            .iter()
+            .any(|l| l.check_language() || terms::labelled_file(&l.text).is_some());
+    if (table || bilingual || lines.iter().any(|l| cells::ambiguous_clock(&l.text)))
         && let Ok(zh) = read_lines(&handler, Pass::Chinese, pixels, cancel)
     {
+        cells::recheck_values(&mut lines, &zh, |bounds| {
+            let mut read = read_lines(&handler, Pass::Row(bounds), None, cancel).ok()?;
+            (read.len() == 1).then(|| read.remove(0))
+        });
         if bilingual {
+            terms::check_file_labels(&handler, &mut lines, &zh, cancel);
             for line in lines.iter_mut().filter(|l| l.check_language()) {
                 if let Some(other) = zh.iter().find(|r| r.bounds == line.bounds)
                     && !values(&other.text)
@@ -153,7 +162,9 @@ fn recognize(
             cells::recover(&mut lines, zh);
         }
     }
-    if lines.iter().any(|l| l.needs_retry() || l.term.is_some())
+    if lines
+        .iter()
+        .any(|l| l.needs_retry() || l.term.is_some() || l.needs_identifier_check())
         && let Ok(retry) = read_lines(&handler, Pass::English, pixels, cancel)
     {
         refine_english(&mut lines, &retry);
@@ -162,23 +173,28 @@ fn recognize(
                 terms::check(&handler, line, area, &retry, cancel);
             }
         }
+        // An identifier can have a lower score in a crop even when a second
+        // language model agrees on the file name. Keep its original context.
+        for line in lines
+            .iter_mut()
+            .filter(|l| l.needs_identifier_check())
+            .take(2)
+        {
+            if let Ok(result) = read_lines(&handler, Pass::Row(line.bounds), None, cancel)
+                && let [candidate] = result.as_slice()
+                && (candidate.confidence >= line.confidence
+                    || terms::confirmed_file(line, candidate, &retry))
+            {
+                line.check_letters(&candidate.text);
+            }
+        }
+        if let Some(img) = pixels {
+            detail::bilingual(&mut lines, &retry, img, cancel);
+        }
     }
     if let Some(img) = pixels {
+        detail::sentences(&mut lines, img, cancel);
         labels::refine(&mut lines, img, cancel);
-    }
-    // A few pixels of margin can change Latin letters inside mixed-script
-    // identifiers. Isolate the uncertain row, with bounded work on long pages.
-    for line in lines
-        .iter_mut()
-        .filter(|l| l.needs_identifier_check())
-        .take(2)
-    {
-        if let Ok(result) = read_lines(&handler, Pass::Row(line.bounds), None, cancel)
-            && let [candidate] = result.as_slice()
-            && candidate.confidence >= line.confidence
-        {
-            line.check_letters(&candidate.text);
-        }
     }
     check_active(cancel)?;
     Ok(lines)
@@ -365,6 +381,7 @@ fn read_lines(
         return Ok(Vec::new());
     };
     let mut lines = Vec::new();
+    let mut checks = Vec::new();
     for observation in results.iter() {
         check_active(cancel)?;
         let code = matches!(pass, Pass::Code(_));
@@ -391,6 +408,13 @@ fn read_lines(
             } else {
                 None
             };
+            if matches!(pass, Pass::Auto | Pass::AutoCpu)
+                && pixels.is_some()
+                && checks.len() < 4
+                && let Some(token) = inline::token(&text, &candidate, &observation)
+            {
+                checks.push((lines.len(), token));
+            }
             let text = layout::spacing(&candidate, &text, pixels);
             lines.push(Line {
                 term,
@@ -398,6 +422,12 @@ fn read_lines(
                 text,
                 confidence: candidate.confidence(),
             });
+        }
+    }
+    if let Some(img) = pixels {
+        for (index, token) in checks {
+            check_active(cancel)?;
+            token.recheck(&mut lines, index, img, handler, cancel);
         }
     }
     Ok(lines)

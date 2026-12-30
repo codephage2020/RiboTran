@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {test} = require('node:test');
-const {options, score, evaluate, validate, load} = require('./ocr-benchmark.cjs');
+const {options, score, evaluate, validate, load, checked} = require('./ocr-benchmark.cjs');
 
 const example = {
   image: 'crates/macos/src/ocr/prepare.png',
@@ -21,7 +21,8 @@ test('every checked-in image has scorable truth with all anchors and critical fi
   const ids = new Set(fixtures.map(f => f.id));
   for (const id of ['long-scroll', 'journal-columns', 'museum-programme', 'invoice-table', 'ferry-log',
     'mail-tilted', 'mail-compressed', 'chinese-report', 'mobile-chat', 'dark-terminal', 'technical-guide',
-    'ui-dark-settings', 'ui-dark-services', 'ui-settings', 'ui-services', 'mail-clean']) assert(ids.has(id), id);
+    'ui-dark-settings', 'ui-dark-services', 'ui-settings', 'ui-services', 'mail-clean',
+    'subtitle-sheet', 'workshop-handout', 'bird-notes']) assert(ids.has(id), id);
   for (const {id, fixture} of fixtures) {
     for (const os of ['darwin', 'win32']) assert(fixture.limits?.[os], id + ' ' + os);
     const r = score(fixture, fixture.lines.join('\n'));
@@ -29,6 +30,45 @@ test('every checked-in image has scorable truth with all anchors and critical fi
     assert.equal(r.order.hits, fixture.anchors.length, id);
     assert.equal(r.critical.hits, fixture.critical.length, id);
     if (r.table) assert.deepEqual(r.table.mismatches, [], id);
+  }
+});
+
+test('engine comparisons cannot skip pages, select a different service or report calibration as acceptance', () => {
+  assert.equal(options(['--app', 'a', '--compare', '--diagnostics']).compare, true);
+  for (const args of [['--measure'], ['--fixtures', 'other'], ['--service', 'rapid']]) {
+    assert.throws(() => options(['--app', 'a', '--compare', ...args]));
+  }
+  const result = {id: 'example', ...evaluate(example, {text}, limits, false)};
+  const report = {platform: process.platform, service: 'default', failed: 0, measured: 0, results: [result]};
+  const ids = ['example'];
+  assert.equal(checked(report, ids).row[1], '1/1');
+  assert.throws(() => checked(report, ['example', 'missing']));
+  for (const diff of [{service: 'other'}, {platform: 'other'}, {measured: 1}, {failed: 1},
+    {results: [{...result, status: 'MEASURE'}]}, {results: [{...result, limits: undefined}]}]) {
+    assert.throws(() => checked({...report, ...diff}, ids));
+  }
+  const empty = {id: 'example', ...evaluate(example, {text: ''}, limits, false)};
+  assert.equal(checked({...report, service: 'system', failed: 1, results: [empty]}, ids).errors, 1);
+});
+
+test('comparison keeps native accuracy failures visible and blocks every engine error', () => {
+  const check = (service, response) => {
+    const result = {id: 'example', ...evaluate(example, response, limits, false)};
+    const report = {platform: process.platform, service, measured: 0,
+      failed: Number(result.status !== 'PASS'), results: [result]};
+    return checked(report, ['example']);
+  };
+  const wrong = {text: text.replace('$12.30', '$12.80')};
+  assert.equal(check('default', wrong).blocked, true);
+  const native = check('system', wrong);
+  assert.equal(native.blocked, false);
+  assert.equal(native.row[1], '0/1');
+  assert.equal(native.row.at(-1), 'example');
+  for (const service of ['system', 'default']) {
+    assert.equal(check(service, {text}).blocked, false);
+    for (const err of [{text: '  \n'}, {error: 'ETIMEDOUT'}, {error: 'exit=1'}, {error: 'invalid OCR response'}]) {
+      assert.equal(check(service, err).blocked, true);
+    }
   }
 });
 
@@ -215,6 +255,13 @@ test('spaces cannot hide extra digits in an amount, code, date or time', () => {
 });
 
 test('invalid truth, ambiguous anchors, missing options and malformed limits are rejected', () => {
+  assert.equal(options(['--app', 'a']).service, 'default');
+  for (const service of ['system', 'rapid', 'default']) {
+    assert.equal(options(['--app', 'a', '--service', service]).service, service);
+  }
+  for (const service of ['baidu', 'cloud', 'DEFAULT', '']) {
+    assert.throws(() => options(['--app', 'a', '--service', service]));
+  }
   assert.equal(options(['--app', 'a', '--diagnostics']).diagnostics, true);
   assert.throws(() => options(['--app', 'a', '--fixtures', 'private', '--diagnostics']));
   for (const args of [[], ['--app'], ['--app', '--measure'], ['--app', 'a', '--output'],

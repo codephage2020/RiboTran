@@ -1,0 +1,2 @@
+# Keep the bundled OCR weights and character dictionary byte-exact on Windows.
+/crates/core/data/ppocrv6-tiny/* binary

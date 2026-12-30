@@ -2,6 +2,8 @@
 //! height, so a retina screenshot and a thumbnail use the same rules.
 
 mod columns;
+mod pixels;
+pub use pixels::flatten_alpha;
 
 const BLOCK_GAP: f64 = 3.4;
 
@@ -210,12 +212,80 @@ fn aligned(a: &Row, b: &Row, h: f64) -> usize {
     matches
 }
 
+// A compact sequence sharing a delimiter can identify a field in a narrow
+// table. Keep ordinary hyphenated words and slash-separated glosses as text.
+fn field_separator(text: &str) -> Option<char> {
+    let value = text.trim().trim_start_matches(['$', '€', '¥', '£']);
+    let sep = value
+        .chars()
+        .find(|c| !c.is_alphanumeric() && !c.is_whitespace())?;
+    if sep != '+' && (!matches!(sep, '-' | '.' | '/') || !value.chars().any(char::is_numeric)) {
+        return None;
+    }
+    value
+        .split(sep)
+        .map(str::trim)
+        .all(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric))
+        .then_some(sep)
+}
+
+// Two aligned margins alone are just as common in lists, chats and prose.
+// Require a short heading over three or more distinct, regularly spaced
+// records with a recurring field format in the same column.
+fn paired_table(rows: &[Row], h: f64) -> Option<usize> {
+    let head = &rows[0];
+    if head.cells.len() != 2
+        || head.cells[1].left - head.cells[0].right < h
+        || head.cells.iter().any(|c| {
+            c.width() > 8. * h
+                || !c
+                    .text
+                    .chars()
+                    .all(|s| s.is_alphabetic() || s.is_whitespace())
+        })
+    {
+        return None;
+    }
+    let first = rows.get(1)?;
+    let pitch = first.y - head.y;
+    if first.cells.len() != 2 || !(1.2 * h..=3.2 * h).contains(&pitch) {
+        return None;
+    }
+    for col in 0..2 {
+        let Some(sep) = field_separator(&first.cells[col].text) else {
+            continue;
+        };
+        let mut count = 1;
+        let mut varied = false;
+        for pair in rows.windows(2) {
+            let row = &pair[1];
+            if row.cells.len() != 2
+                || row.cells[1].left - row.cells[0].right < h
+                || (row.y - pair[0].y - pitch).abs() > 0.45 * h
+                || aligned(head, row, h) != 2
+                || field_separator(&row.cells[col].text) != Some(sep)
+            {
+                break;
+            }
+            varied |= row.cells[col].text != first.cells[col].text;
+            count += 1;
+        }
+        if count >= 4 && varied {
+            return Some(count);
+        }
+    }
+    None
+}
+
 /// Require three successive rows with a common column template before
-/// assigning tabs. A two-column list remains a list.
+/// assigning tabs. Two-column tables need additional evidence.
 fn table<'a>(rows: &'a [Row<'a>], h: f64) -> Option<(&'a Row<'a>, usize)> {
     let seed = rows.get(..3)?;
     let master = seed.iter().max_by_key(|r| r.cells.len())?;
     let n = master.cells.len();
+    if n == 2 {
+        return paired_table(rows, h).map(|count| (&rows[0], count));
+    }
     if n < 3
         || master
             .cells
@@ -355,8 +425,25 @@ fn prose(rows: &[Row], x: f64, h: f64) -> Option<std::ops::Range<usize>> {
     if rows.len() < 4 {
         return None;
     }
+    if paragraphs(rows, x, h, false) {
+        return Some(start..end);
+    }
+    // A narrow set of notes can have much shorter lines. Check between
+    // larger vertical gaps so a multi-line header or footer stays outside.
+    for part in rows.chunk_by(|a, b| b.y - a.y <= 2.4 * h) {
+        if part.len() >= 8 && paragraphs(part, x, h, true) {
+            return Some(start..start + part.len());
+        }
+        start += part.len();
+    }
+    None
+}
+
+fn paragraphs(rows: &[Row], x: f64, h: f64, with_notes: bool) -> bool {
     let mut count = [0_usize; 2];
     let mut long = [0_usize; 2];
+    let mut text = [0_usize; 2];
+    let mut margins = [None; 2];
     let mut width = [0_f64; 2];
     let mut first = [f64::INFINITY; 2];
     let mut last = [f64::NEG_INFINITY; 2];
@@ -365,6 +452,24 @@ fn prose(rows: &[Row], x: f64, h: f64) -> Option<std::ops::Range<usize>> {
         let mut present = [false; 2];
         for r in &row.cells {
             let s = usize::from(r.left >= x);
+            if with_notes {
+                // One stable margin on each side of a wide, empty gutter.
+                if present[s]
+                    || (r.left - *margins[s].get_or_insert(r.left)).abs() > h
+                    || (r.left - x).abs().min((r.right - x).abs()) < h
+                {
+                    return false;
+                }
+                if r.width() >= 4. * r.height()
+                    && r.text
+                        .chars()
+                        .filter(|c| c.is_alphabetic())
+                        .nth(5)
+                        .is_some()
+                {
+                    text[s] += 1;
+                }
+            }
             if present[s] {
                 continue;
             }
@@ -383,15 +488,29 @@ fn prose(rows: &[Row], x: f64, h: f64) -> Option<std::ops::Range<usize>> {
     // next to log messages and alternating chat bubbles stay chronological.
     let span = [last[0] - first[0], last[1] - first[1]];
     let overlap = last[0].min(last[1]) - first[0].max(first[1]);
-    let dense = (0..2).all(|s| {
+    if with_notes {
+        // Independent wrapping gives both shared and unpaired baselines.
+        // Keep aligned fields and alternating messages in their row order.
+        let wide = usize::from(width[1] > width[0]);
+        return paired >= 2
+            && overlap >= 0.55 * span[0].min(span[1])
+            && width[1 - wide] < 0.65 * width[wide]
+            && long[wide] * 2 >= count[wide]
+            && (0..2).all(|s| {
+                count[s] >= 6
+                    && count[s] >= paired + 2
+                    && text[s] * 2 >= count[s]
+                    && span[s] <= 2. * h * (count[s] - 1) as f64
+            });
+    }
+    (0..2).all(|s| {
         count[s] >= 4
             && long[s] >= 3
             && long[s] * 2 >= count[s]
             && span[s] <= 2.3 * h * (count[s] - 1) as f64
     }) && overlap >= span[0].min(span[1]) * 0.55
         && width[0].min(width[1]) >= 0.5 * width[0].max(width[1])
-        && (paired >= 2 || span[0].max(span[1]) <= 1.65 * h * (count[0].max(count[1]) - 1) as f64);
-    dense.then_some(start..end)
+        && (paired >= 2 || span[0].max(span[1]) <= 1.65 * h * (count[0].max(count[1]) - 1) as f64)
 }
 
 /// A centered action can share a baseline with a tall heading or sit on a

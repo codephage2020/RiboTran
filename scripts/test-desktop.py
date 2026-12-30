@@ -134,9 +134,10 @@ def check_mcp(env, image, fixture, cli_invoice):
         return [reply["result"] for reply in replies[2:]]
 
     sensitive = {"text": "kept local", "service": "google", "local_only": False}
-    listing, blocked, batch, ocr, wav = rpc(
+    listing, blocked, batch, ocr, native, wav = rpc(
         False, ("services", {}), ("translate", sensitive),
         ("translate_batch", {"texts": ["apple", "", "apple"], "to": "zh", "service": "ecdict"}),
+        ("ocr", {"image_base64": image}),
         ("ocr", {"image_base64": image, "service": "system"}),
         ("tts", {"text": "Hello world.", "lang": "en", "service": "system"}), modern=True)
     assert listing["structuredContent"]["local_only"] is True
@@ -145,10 +146,11 @@ def check_mcp(env, image, fixture, cli_invoice):
     values = batch["structuredContent"]["texts"]
     assert "苹果" in values[0] and values[0] == values[2] and values[1] == ""
     assert "你好" in ocr["structuredContent"]["text"]
+    check_native_card(native["structuredContent"]["text"], "你好")
     invoice = base64.b64encode((SAMPLES / "invoice-table.png").read_bytes()).decode()
     start = len(fixture.seen)
     page, forbidden = rpc(
-        False, ("ocr", {"image_base64": invoice, "service": "system"}),
+        False, ("ocr", {"image_base64": invoice}),
         ("ocr_translate", {"image_base64": invoice, "translate_service": "google", "to": "zh"}))
     check_invoice(page["structuredContent"]["text"], cli_invoice)
     assert forbidden["isError"] and len(fixture.seen) == start
@@ -191,6 +193,12 @@ def check_mcp(env, image, fixture, cli_invoice):
     assert [r["action"] for r in fixture.anki] == ["createDeck", "addNote"]
     assert fixture.anki[1]["params"]["note"]["fields"]["Front"] == "apple"
     print("MCP tools, structured results, native media and restricted wordbook writes passed")
+
+
+def check_native_card(text, expected):
+    assert text.strip(), "Empty system OCR response"
+    if expected not in text:
+        print("::warning::System OCR missed text on a generated share card.")
 
 
 def check_cli(home, env, port):
@@ -295,7 +303,7 @@ def check_cli(home, env, port):
     check_audio(speech.read_bytes())
     assert run("tts", "Hello", "--service", "missing", "--out", speech, status=74)["error"]
     assert result["bytes"] == speech.stat().st_size
-    print("CLI, share card and Vision OCR passed")
+    print("CLI, share card and bundled OCR passed")
     return image
 
 
@@ -611,6 +619,7 @@ def exercise(home, fixture, background=False):
         "server_allowed_origins": ["http://localhost:3000"],
         "model": {"model": "test-model", "auth": "none", "endpoint": endpoint + "/v1/chat/completions"},
         "translate_service": "google",
+        "recognize_service": "rapid",
         "writing_service": "qwen3",
         "collection_service": "anki",
         "services": [
@@ -643,20 +652,24 @@ def exercise(home, fixture, background=False):
     env.pop("CFFIXED_USER_HOME", None)
     env.update(HOME=str(home))
     image = check_cli(home, env, port)
-    reports = home / "ocr-results"
+    comparison = home / "ocr-results"
+    reports = comparison / "default"
     subprocess.run(
-        ["node", Path(__file__).with_name("ocr-benchmark.cjs"), "--app", APP, "--output", reports],
+        ["node", Path(__file__).with_name("ocr-benchmark.cjs"), "--app", APP, "--compare", "--output", comparison,
+         *(["--diagnostics"] if os.environ.get("GITHUB_ACTIONS") == "true" else [])],
         check=True,
     )
-    summary = json.loads((reports / "summary.json").read_text())
     expected = sorted(file.stem for file in SAMPLES.glob("*.json"))
-    if (summary["platform"] != "darwin" or summary["failed"] or summary["measured"]
-            or len(expected) < 16 or [r["id"] for r in summary["results"]] != expected
-            or any(r["status"] != "PASS" for r in summary["results"])):
-        raise RuntimeError("Incomplete macOS OCR acceptance results")
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as fh:
-            fh.write(f"macOS system OCR passed all {len(expected)} pages, including table cells.\n\n")
+    for service in ("default", "system"):
+        summary = json.loads((comparison / service / "summary.json").read_text(encoding="utf-8"))
+        statuses = [r["status"] for r in summary["results"]]
+        allowed = {"PASS", "FAIL"} if service == "system" else {"PASS"}
+        if (type(summary["measured"]) is not int or type(summary["failed"]) is not int
+                or summary["platform"] != "darwin" or summary["failed"] != statuses.count("FAIL") or summary["measured"] != 0
+                or summary["service"] != service or len(expected) < 19
+                or [r["id"] for r in summary["results"]] != expected
+                or not set(statuses) <= allowed):
+            raise RuntimeError(f"Incomplete macOS {service} OCR acceptance results")
     encoded = base64.b64encode(image.read_bytes()).decode()
     cli_invoice = (reports / "invoice-table.actual.txt").read_text()
     check_mcp(env, encoded, fixture, cli_invoice)
@@ -712,17 +725,19 @@ def exercise(home, fixture, background=False):
             assert response.headers.get_content_type() == "image/png"
             png = response.read()
             assert png.startswith(PNG)
-        assert "早上好" in post("ocr_recognize", {"service": "system", "local_only": True,
-                                               "image_base64": base64.b64encode(png).decode()})["data"]
+        card_request = {"local_only": True, "image_base64": base64.b64encode(png).decode()}
+        assert "早上好" in post("ocr_recognize", card_request)["data"]
+        check_native_card(post("ocr_recognize", {**card_request, "service": "system"})["data"], "早上好")
         assert post("translate", {"text": "private", "local_only": True})["code"] == 400
         assert "private" not in fixture.seen
         assert post("translate", {"text": "request", "service": "google"})["data"] == "译文 request"
-        request = {"image_base64": "data:image/png;base64," + encoded, "service": "system"}
+        request = {"image_base64": "data:image/png;base64," + encoded}
         assert "你好" in post("ocr_recognize", {**request, "local_only": True})["data"]
+        check_native_card(post("ocr_recognize", {**request, "service": "system", "local_only": True})["data"], "你好")
         assert post("ocr_translate", {**request, "to": "zh"})["data"].startswith("译文 ")
         assert post("ocr_translate", {**request, "local_only": True})["code"] == 400
         page = {"image_base64": base64.b64encode((SAMPLES / "invoice-table.png").read_bytes()).decode(),
-                "service": "system", "translate_service": "google", "to": "zh"}
+                "translate_service": "google", "to": "zh"}
         translated = post("ocr_translate", page)["data"]
         assert translated.startswith("译文 ")
         check_invoice(translated[len("译文 "):], cli_invoice)

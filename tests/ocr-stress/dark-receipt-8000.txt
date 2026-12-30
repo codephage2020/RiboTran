@@ -1,0 +1,182 @@
+North Street Stationery
+Trade counter    Itemized sales report
+Prices in USD
+Code	Description	Qty	Amount
+41630	A5 grid notebook	1	1.43
+41641	Canvas pencil case	6	18.60
+41652	Card sleeve	2	9.54
+41663	Maple paper clips	7	45.08
+41674	Black gel pen	3	24.33
+41685	Wax seal set	8	78.24
+41696	Desk calendar	4	45.80
+41707	Drawing pad	9	118.08
+41718	Glass pen stand	5	73.95
+41729	Blue ink refill	1	16.46
+41740	Travel sketchbook	6	108.78
+41751	Linen bookmark	2	39.60
+41762	Recycled kraft bag	7	150.29
+41773	Binder clips	3	69.42
+41784	Rubber eraser	8	198.48
+41795	Archive folder	4	105.92
+41806	Index cards	9	27.18
+41817	Green highlighter	5	23.45
+41828	Return pocket ruler	1	-6.36
+41839	Letter paper	6	48.18
+41850	A5 grid notebook	2	19.40
+41861	Canvas pencil case	7	79.59
+41872	Card sleeve	3	39.12
+41883	Maple paper clips	8	117.68
+41894	Black gel pen	4	65.52
+41905	Wax seal set	9	162.45
+41916	Desk calendar	5	98.60
+41927	Drawing pad	1	21.39
+41938	Glass pen stand	6	138.36
+41949	Blue ink refill	2	49.46
+41960	Travel sketchbook	7	184.80
+41971	Linen bookmark	3	8.82
+41982	Archive folder	8	36.88
+41993	Index cards	4	25.12
+42004	Green highlighter	9	71.55
+42015	Pocket ruler	5	48.10
+42026	Letter paper	1	11.29
+42037	A5 grid notebook	6	77.76
+42048	Canvas pencil case	2	29.26
+42059	Card sleeve	7	114.10
+42070	Maple paper clips	3	53.91
+42081	Black gel pen	8	157.12
+42092	Wax seal set	4	85.24
+42103	Desk calendar	9	206.82
+42114	Drawing pad	5	123.25
+42125	Glass pen stand	1	26.32
+42136	Blue ink refill	6	17.16
+42147	Travel sketchbook	2	9.06
+42158	Linen bookmark	7	43.40
+42169	Return recycled kraft bag	3	-23.61
+42180	Binder clips	8	76.32
+42191	Rubber eraser	4	44.84
+42202	Archive folder	9	115.92
+42213	Index cards	5	72.75
+42224	Green highlighter	1	16.22
+42235	Pocket ruler	6	107.34
+42246	Letter paper	2	39.12
+42257	A5 grid notebook	7	148.61
+42268	Canvas pencil case	3	68.70
+42279	Card sleeve	8	196.56
+42290	Maple paper clips	4	104.96
+42301	Black gel pen	9	25.02
+42312	Wax seal set	5	22.25
+42323	Desk calendar	1	6.12
+42334	Drawing pad	6	46.74
+42345	Glass pen stand	2	18.92
+42356	Blue ink refill	7	77.91
+42367	Travel sketchbook	3	38.40
+42378	Linen bookmark	8	115.76
+42389	Archive folder	4	64.56
+42400	Index cards	9	160.29
+42411	Green highlighter	5	97.40
+42422	Pocket ruler	1	21.15
+42433	Letter paper	6	136.92
+42444	A5 grid notebook	2	48.98
+42455	Canvas pencil case	7	183.12
+42466	Card sleeve	3	8.10
+42477	Maple paper clips	8	34.96
+42488	Black gel pen	4	24.16
+42499	Wax seal set	9	69.39
+42510	Return desk calendar	5	-46.90
+42521	Drawing pad	1	11.05
+42532	Glass pen stand	6	76.32
+42543	Blue ink refill	2	28.78
+42554	Travel sketchbook	7	112.42
+42565	Linen bookmark	3	53.19
+42576	Recycled kraft bag	8	155.20
+42587	Binder clips	4	84.28
+42598	Rubber eraser	9	204.66
+42609	Archive folder	5	122.05
+42620	Index cards	1	26.08
+42631	Green highlighter	6	15.72
+42642	Pocket ruler	2	8.58
+42653	Letter paper	7	41.72
+42664	A5 grid notebook	3	22.89
+42675	Canvas pencil case	8	74.40
+42686	Card sleeve	4	43.88
+42697	Maple paper clips	9	113.76
+42708	Black gel pen	5	71.55
+42719	Wax seal set	1	15.98
+42730	Desk calendar	6	105.90
+42741	Drawing pad	2	38.64
+42752	Glass pen stand	7	146.93
+42763	Blue ink refill	3	67.98
+42774	Travel sketchbook	8	194.64
+42785	Linen bookmark	4	104.00
+42796	Archive folder	9	22.86
+42807	Index cards	5	21.05
+42818	Green highlighter	1	5.88
+42829	Pocket ruler	6	45.30
+42840	Letter paper	2	18.44
+42851	Return a5 grid notebook	7	-76.23
+42862	Canvas pencil case	3	37.68
+42873	Card sleeve	8	113.84
+42884	Maple paper clips	4	63.60
+42895	Black gel pen	9	158.13
+42906	Wax seal set	5	96.20
+42917	Desk calendar	1	20.91
+42928	Drawing pad	6	135.48
+42939	Glass pen stand	2	48.50
+42950	Blue ink refill	7	181.44
+42961	Travel sketchbook	3	7.38
+42972	Linen bookmark	8	33.04
+42983	Recycled kraft bag	4	23.20
+42994	Binder clips	9	67.23
+43005	Rubber eraser	5	45.70
+43016	Archive folder	1	10.81
+43027	Index cards	6	74.88
+43038	Green highlighter	2	28.30
+43049	Pocket ruler	7	110.74
+43060	Letter paper	3	52.47
+43071	A5 grid notebook	8	153.28
+43082	Canvas pencil case	4	83.32
+43093	Card sleeve	9	202.50
+43104	Maple paper clips	5	120.85
+43115	Black gel pen	1	25.84
+43126	Wax seal set	6	14.28
+43137	Desk calendar	2	8.10
+43148	Drawing pad	7	40.04
+43159	Glass pen stand	3	22.17
+43170	Blue ink refill	8	72.48
+43181	Travel sketchbook	4	42.92
+43192	Return linen bookmark	9	-111.60
+43203	Archive folder	5	70.35
+43214	Index cards	1	15.74
+43225	Green highlighter	6	104.46
+43236	Pocket ruler	2	38.16
+43247	Letter paper	7	145.25
+43258	A5 grid notebook	3	67.26
+43269	Canvas pencil case	8	192.72
+43280	Card sleeve	4	103.04
+43291	Maple paper clips	9	20.70
+43302	Black gel pen	5	19.85
+43313	Wax seal set	1	5.64
+43324	Desk calendar	6	43.86
+43335	Drawing pad	2	17.96
+43346	Glass pen stand	7	74.55
+43357	Blue ink refill	3	36.96
+43368	Travel sketchbook	8	111.92
+43379	Linen bookmark	4	62.64
+43390	Recycled kraft bag	9	155.97
+43401	Binder clips	5	95.00
+43412	Rubber eraser	1	20.67
+43423	Archive folder	6	134.04
+43434	Index cards	2	48.02
+43445	Green highlighter	7	179.76
+43456	Pocket ruler	3	6.66
+43467	Letter paper	8	31.12
+43478	A5 grid notebook	4	22.24
+43489	Canvas pencil case	9	65.07
+43500	Card sleeve	5	44.50
+43511	Maple paper clips	1	10.57
+43522	Black gel pen	6	73.44
+43533	Return wax seal set	2	-27.82
+43544	Desk calendar	7	109.06
+43555	Drawing pad	3	51.75
+Total collected   USD 11551.68
+End of report

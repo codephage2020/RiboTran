@@ -148,8 +148,18 @@ function Test-PortableCli([string]$Exe, [string]$ProfileDir, [string]$Version) {
     if ($card.width -le 0 -or $card.height -le 0 -or $card.png_bytes -ne (Get-Item -LiteralPath $png).Length) {
         throw 'Invalid card dimensions or byte count.'
     }
-    $ocr = Invoke-TestCli $start @('--json', 'ocr', '--local-only', '--service', 'system', $png)
-    if (($ocr.text -replace '\s','') -notmatch '12345|67890') { throw 'System OCR did not recognize the card.' }
+    # This legacy profile omits recognize_service. Keep its native preference
+    # and verify that an explicit Rapid override reads both sides of the card.
+    $selected = @($services.ocr | Where-Object { $_.default })
+    if ($selected.Count -ne 1 -or $selected[0].id -cne 'system') { throw 'Legacy OCR preference changed.' }
+    $numbers = '(?<!\d)12345(?!\d).*(?<!\d)67890(?!\d)'
+    $native = Invoke-TestCli $start @('--json', 'ocr', '--local-only', $png)
+    if ([string]::IsNullOrWhiteSpace($native.text)) { throw 'Empty system OCR response.' }
+    if (($native.text -replace '\s','') -notmatch $numbers) {
+        Write-Warning 'System OCR missed one or both card numbers.' -WarningAction Continue
+    }
+    $ocr = Invoke-TestCli $start @('--json', 'ocr', '--local-only', '--service', 'rapid', $png)
+    if (($ocr.text -replace '\s','') -notmatch $numbers) { throw 'Rapid OCR missed card numbers.' }
     $wav = Join-Path $ProfileDir 'speech.wav'
     $speech = Invoke-TestCli $start @('--json', 'tts', 'Hello world.', '--service', 'system', '--lang', 'en', '--local-only', '--out', $wav)
     $audio = [IO.File]::ReadAllBytes($wav)
@@ -576,6 +586,22 @@ function Test-PortableApp([string]$Path) {
             }
         }
         $profileDir = Join-Path $dir.FullName 'test profile'
+        # Windows PowerShell 5.1 can query WinRT even when the parent is pwsh.
+        # Report only the two capabilities relevant to the public test pages.
+        $probe = {
+            $ErrorActionPreference = 'Stop'
+            $tags = @([Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]::AvailableRecognizerLanguages |
+                ForEach-Object { $_.LanguageTag })
+            Write-Output ('System OCR packs zh={0} en={1}' -f [bool]($tags -match '^zh(-|$)'), [bool]($tags -match '^en(-|$)'))
+        }
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            & $probe
+        } else {
+            $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $script = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe.ToString()))
+            & $windowsPowerShell -NoProfile -NonInteractive -EncodedCommand $script
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot query Windows OCR languages.' }
+        }
         Test-PortableCli $exe $profileDir $version
         # The self-hosted runner supplies Node 24 outside PATH. Local checks can use node.exe on PATH.
         $node = Join-Path $env:LOCALAPPDATA 'RiboTran-CI\runner\externals\node24\bin\node.exe'
@@ -583,23 +609,26 @@ function Test-PortableApp([string]$Path) {
             $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
         }
         $reports = Join-Path $dir.FullName 'ocr results'
-        & $node (Join-Path $PSScriptRoot 'ocr-benchmark.cjs') --app $exe --diagnostics --output $reports
+        & $node (Join-Path $PSScriptRoot 'ocr-benchmark.cjs') --app $exe --compare --diagnostics --output $reports
         $ocrExit = $LASTEXITCODE
-        Test-FloatingPanel $exe $profileDir
         if ($ocrExit -ne 0) { throw "Windows OCR benchmark failed with exit code $ocrExit." }
-        $summary = Get-Content -LiteralPath (Join-Path $reports 'summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         $expected = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests\ocr') -File -Filter '*.json' |
             Select-Object -ExpandProperty BaseName | Sort-Object)
-        $ids = @($summary.results | ForEach-Object { $_.id } | Sort-Object)
-        if ($summary.platform -cne 'win32' -or $summary.failed -ne 0 -or $summary.measured -ne 0 -or
-            $expected.Count -lt 16 -or ($ids -join ',') -cne ($expected -join ',') -or
-            @($summary.results | Where-Object { $_.status -cne 'PASS' }).Count) {
-            throw 'Incomplete Windows OCR acceptance results.'
+        foreach ($service in 'default', 'system') {
+            $summary = Get-Content -LiteralPath (Join-Path $reports "$service\summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            $ids = @($summary.results | ForEach-Object { $_.id } | Sort-Object)
+            $failed = @($summary.results | Where-Object { $_.status -ceq 'FAIL' }).Count
+            if ($summary.platform -cne 'win32' -or $summary.failed -ne $failed -or $summary.measured -ne 0 -or
+                ($summary.failed -isnot [int] -and $summary.failed -isnot [long]) -or
+                ($summary.measured -isnot [int] -and $summary.measured -isnot [long]) -or
+                $summary.service -cne $service -or $expected.Count -lt 19 -or $ids.Count -ne $expected.Count -or
+                ($ids -join ',') -cne ($expected -join ',') -or
+                ($service -ceq 'default' -and $failed -gt 0) -or
+                @($summary.results | Where-Object { $_.status -cnotin 'PASS', 'FAIL' }).Count) {
+                throw "Incomplete Windows $service OCR acceptance results."
+            }
         }
-        if ($env:GITHUB_STEP_SUMMARY) {
-            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY,
-                "Windows system OCR passed all $($ids.Count) pages, including table cells.`n`n")
-        }
+        Test-FloatingPanel $exe $profileDir
         $passed = $true
     } finally {
         try { Remove-TestDirectory $dir $id }

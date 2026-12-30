@@ -1,6 +1,7 @@
 //! Keep discovery, dispatch and the desktop's integration guide in sync.
 use super::{MAX_TEXT, PAGE_MAX_TEXTS};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ribotran_core::config::DEFAULT_OCR;
 use serde_json::{Value, json};
 
 // Required fields precede optional ones. The same allowlist validates actual requests.
@@ -218,10 +219,10 @@ impl Tool {
                 json!({"texts":["Good morning.","See you soon."],"to":"zh","service":"qwen3"})
             }
             Tool::Ocr => {
-                json!({"image_base64":STANDARD.encode(include_bytes!("../../../macos/src/ocr/prepare.png")),"service":"system"})
+                json!({"image_base64":STANDARD.encode(include_bytes!("../../../macos/src/ocr/prepare.png")),"service":DEFAULT_OCR})
             }
             Tool::OcrTranslate => {
-                json!({"image_base64":STANDARD.encode(include_bytes!("../../../macos/src/ocr/prepare.png")),"service":"system","translate_service":"qwen3","to":"zh"})
+                json!({"image_base64":STANDARD.encode(include_bytes!("../../../macos/src/ocr/prepare.png")),"service":DEFAULT_OCR,"translate_service":"qwen3","to":"zh"})
             }
             Tool::Qr => json!({"image_base64":STANDARD.encode(include_bytes!("qr.png"))}),
             Tool::Tts => json!({"text":"你好，世界。","lang":"zh","service":"system"}),

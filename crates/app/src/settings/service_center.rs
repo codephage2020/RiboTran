@@ -198,7 +198,7 @@ impl Route {
                 Scope::Write
             } else if !def.is_local() {
                 Scope::Remote
-            } else if def.ollama_model().is_some() || matches!(id, "rapid" | "kokoro") {
+            } else if service_forms::is_optional_model(def) {
                 Scope::Optional(def.kind, def.id)
             } else {
                 Scope::Local
@@ -1198,12 +1198,27 @@ mod tests {
     }
 
     #[test]
+    fn saved_screenshot_engines_keep_their_setup_requirements() {
+        let mut settings = Settings {
+            recognize_service: SYSTEM_OCR.into(),
+            ..Default::default()
+        };
+        let route = Route::for_tool(Tool::Ocr, &settings);
+        assert_eq!(route.name, "系统 OCR");
+        assert_eq!(route.scope, Scope::Local);
+        settings.recognize_service = "glm-ocr".into();
+        assert_eq!(
+            Route::for_tool(Tool::Ocr, &settings).scope,
+            Scope::Optional(ServiceKind::Recognize, "glm-ocr")
+        );
+    }
+
+    #[test]
     fn rows_show_the_saved_routes_and_separate_privileges() {
         let s = Settings {
             translate_service: "google".into(),
             dictionary_service: "ecdict".into(),
             writing_service: WritingService::Qwen3Small,
-            recognize_service: "rapid".into(),
             ..Default::default()
         };
         let rows = Route::defaults(&s);
@@ -1212,10 +1227,8 @@ mod tests {
         assert_eq!(rows[0].scope, Scope::Remote);
         assert_eq!(rows[1].scope, Scope::Local);
         assert_eq!(rows[2].name, WritingService::Qwen3Small.label());
-        assert_eq!(
-            rows[3].scope,
-            Scope::Optional(ServiceKind::Recognize, "rapid")
-        );
+        assert_eq!(rows[3].name, "Rapid OCR");
+        assert_eq!(rows[3].scope, Scope::Local);
         assert_eq!(rows[4].scope, Scope::Local);
         assert_eq!(rows[5].scope, Scope::Setup);
         let s = Settings {

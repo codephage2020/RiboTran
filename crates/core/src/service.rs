@@ -384,7 +384,7 @@ pub const RECOGNIZE_SERVICES: &[ServiceDefinition] = &[
         id: "rapid",
         name: "Rapid OCR",
         kind: ServiceKind::Recognize,
-        note: "本机运行 PP-OCRv6 Tiny，首次使用下载约 6 MB。",
+        note: "已内置 PP-OCRv6 Tiny，可直接在本机离线识别截图和图片。",
         fields: NONE,
         free: true,
     },

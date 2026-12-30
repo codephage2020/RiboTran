@@ -202,6 +202,9 @@ impl SettingsView {
                 ServiceKind::Tts,
             ] {
                 for def in service::definitions(kind) {
+                    if !service_forms::is_optional_model(def) {
+                        continue;
+                    }
                     let Some(status) = inventory.model_status(def, &settings) else {
                         continue;
                     };
@@ -652,7 +655,7 @@ impl SettingsView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .child("可选模型与声线"),
                             )
-                            .child(caption("按需检查额外模型，内置词典可直接用。".into())),
+                            .child(caption("检查 Ollama 模型和 Kokoro 声线。".into())),
                     )
                     .child(
                         TextButton::new(

@@ -1,5 +1,5 @@
-//! Vision's language autodetection can skip a solitary digit in an otherwise
-//! complete table. Accept a second observation only in a genuinely empty cell.
+//! Recheck aligned fields against their original image regions. Recover
+//! missed digits only in genuinely empty cells.
 use super::Line;
 use image::GrayImage;
 use objc2_core_foundation::CGRect;
@@ -10,6 +10,88 @@ fn integer(s: &str) -> bool {
 
 pub(super) fn likely_table(lines: &[Line]) -> bool {
     lines.len() <= 2000 && lines.iter().filter(|l| integer(&l.text)).nth(3).is_some()
+}
+
+fn clock(text: &str) -> bool {
+    let Some((h, m)) = text.split_once(':') else {
+        return false;
+    };
+    h.len() == 2 && m.len() == 2 && integer(h) && integer(m) && h < "24" && m < "60"
+}
+
+fn decimal(text: &str) -> bool {
+    text.split_once('.')
+        .is_some_and(|(a, b)| integer(a) && integer(b) && b.len() <= 4)
+}
+
+pub(super) fn ambiguous_clock(text: &str) -> bool {
+    text.len() == 5 && text.starts_with('O') && text.as_bytes()[2] == b':'
+}
+
+// A high confidence score alone is unreliable on small decimals. Require a
+// conflicting reading of the same box, a repeated column, and a separate crop.
+// Never use a computed total, a neighbouring value or an expected sequence.
+pub(super) fn recheck_values(
+    lines: &mut [Line],
+    retry: &[Line],
+    mut read: impl FnMut(CGRect) -> Option<Line>,
+) {
+    if lines.len() > 2000 || retry.len() > 2000 {
+        return;
+    }
+    let mut remaining = 2;
+    let mut changes = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let old = line.text.as_str();
+        let is_clock = ambiguous_clock(old);
+        if !is_clock && !decimal(old) {
+            continue;
+        }
+        let b = line.bounds;
+        let mut matches = retry.iter().filter(|r| r.bounds == b);
+        let Some(other) = matches.next() else {
+            continue;
+        };
+        let new = other.text.as_str();
+        if other.confidence < 0.5 || matches.next().is_some() || old.len() != new.len() {
+            continue;
+        }
+        if is_clock {
+            if !clock(new) || !new.starts_with('0') || old[1..] != new[1..] {
+                continue;
+            }
+        } else if !decimal(new)
+            || old.find('.') != new.find('.')
+            || old.bytes().zip(new.bytes()).filter(|(a, b)| a != b).count() != 1
+        {
+            continue;
+        }
+        let peers = lines.iter().filter(|r| {
+            (r.bounds.origin.y - b.origin.y).abs() > b.size.height
+                && (r.bounds.origin.x - b.origin.x).abs() < 0.12 * b.size.width
+                && if is_clock {
+                    clock(&r.text)
+                } else {
+                    decimal(&r.text)
+                }
+        });
+        if peers.take(2).count() < 2 {
+            continue;
+        }
+        if let Some(crop) = read(b)
+            && crop.confidence >= 0.9
+            && crop.text == new
+        {
+            changes.push((index, crop.text));
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    for (index, text) in changes {
+        lines[index].text = text;
+    }
 }
 
 // Look for a digit misread in a recurring alphabetic prefix. Keep the
@@ -219,6 +301,34 @@ mod tests {
             bounds: CGRect::new(CGPoint::new(x, y), CGSize::new(0.05, 0.03)),
             text: text.into(),
             confidence: 1.,
+        }
+    }
+
+    #[test]
+    fn columns_do_not_vote_on_the_value_of_a_cell() {
+        for (old, alt, crop, expected) in [
+            ("3.16", "3.76", "3.76", "3.76"),
+            ("3.16", "3.76", "3.16", "3.16"),
+            ("3.16", "3.76", "3.78", "3.16"),
+            ("3.16", "31.6", "31.6", "3.16"),
+            ("-3.16", "3.16", "3.16", "-3.16"),
+            ("3.16", "4.79", "4.79", "3.16"),
+            ("O8:52", "08:52", "08:52", "08:52"),
+            ("O8:52", "08:53", "08:53", "O8:52"),
+            ("O8:92", "08:92", "08:92", "O8:92"),
+        ] {
+            for aligned in [false, true] {
+                let peer = if old.contains(':') { "09:45" } else { "7.29" };
+                let mut lines = [
+                    cell(0.2, 0.3, old),
+                    cell(0.2, 0.4, peer),
+                    cell(if aligned { 0.2 } else { 0.6 }, 0.5, peer),
+                ];
+                recheck_values(&mut lines, &[cell(0.2, 0.3, alt)], |_| {
+                    Some(cell(0.2, 0.3, crop))
+                });
+                assert_eq!(lines[0].text, if aligned { expected } else { old });
+            }
         }
     }
 

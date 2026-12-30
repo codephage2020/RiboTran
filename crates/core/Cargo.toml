@@ -28,6 +28,7 @@ keyring.workspace = true
 rqrr.workspace = true
 rusto-rs.workspace = true
 image.workspace = true
+png = "0.18"
 zip.workspace = true
 roxmltree.workspace = true
 markdown = "1"

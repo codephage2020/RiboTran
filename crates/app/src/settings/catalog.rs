@@ -947,7 +947,7 @@ impl SettingsView {
                     }),
             );
         }
-        if definition.ollama_model().is_some() || matches!(definition.id, "rapid" | "kokoro") {
+        if service_forms::is_optional_model(definition) {
             editor = editor.child(
                 div()
                     .flex()
@@ -1013,6 +1013,7 @@ pub(super) fn is_base_service(kind: ServiceKind, id: &str) -> bool {
 fn service_caption(definition: &service::ServiceDefinition) -> &'static str {
     match (definition.kind, definition.id) {
         (ServiceKind::Recognize, SYSTEM_OCR) => "本机识别",
+        (ServiceKind::Recognize, "rapid") => "内置 · 离线识别",
         (ServiceKind::Tts, "system") => "本机离线朗读",
         (ServiceKind::Translate, OFFLINE_DICTIONARY) => "查词和短语 · 本机",
         (ServiceKind::Translate, "translategemma") => "本机 · 4B 专用翻译",
@@ -1026,7 +1027,6 @@ fn service_caption(definition: &service::ServiceDefinition) -> &'static str {
         (ServiceKind::Translate, "deepl") => "Free、Pro 和 DeepLX",
         (ServiceKind::Translate, "transmart") => "腾讯接口 · 可自建",
         (ServiceKind::Translate | ServiceKind::Tts, "lingva") => "使用可信实例",
-        (ServiceKind::Recognize, "rapid") => "首次下载约 6 MB",
         (ServiceKind::Recognize, "qrcode") => "本机解码二维码",
         (ServiceKind::Recognize, "xfyun") => "中英文混排识别",
         (ServiceKind::Recognize, "ocrspace") => "免费文字识别",
@@ -1316,6 +1316,25 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_list_opens_on_bundled_rapid_or_the_saved_engine() {
+        let kind = ServiceKind::Recognize;
+        let mut settings = ribotran_core::Settings::default();
+        assert_eq!(initial_selection(&settings, kind), "rapid");
+        assert_eq!(
+            base_row_text(kind, "rapid"),
+            ("Rapid OCR", "内置 · 离线识别")
+        );
+        for id in [SYSTEM_OCR, "rapid", "qrcode"] {
+            assert!(is_base_service(kind, id));
+            settings.recognize_service = id.into();
+            assert_eq!(initial_selection(&settings, kind), id);
+        }
+        settings.set_service_entry(service::ServiceEntry::new(kind, "glm-ocr"));
+        settings.recognize_service = "glm-ocr".into();
+        assert_eq!(initial_selection(&settings, kind), "glm-ocr");
+    }
+
+    #[test]
     fn quick_start_persists_a_single_default_without_parallel_requests() {
         let settings =
             catalog_settings(&Default::default(), ServiceKind::Translate, "google", true);
@@ -1370,7 +1389,10 @@ mod tests {
         settings.recognize_service = "baidu".to_string();
         settings.set_service_entry(service::ServiceEntry::new(ServiceKind::Recognize, "baidu"));
         assert!(settings.remove_service(ServiceKind::Recognize, "baidu"));
-        assert_eq!(settings.recognize_service, SYSTEM_OCR);
+        assert_eq!(
+            settings.recognize_service,
+            ribotran_core::config::DEFAULT_OCR
+        );
     }
 
     #[test]
