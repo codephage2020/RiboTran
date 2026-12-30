@@ -199,11 +199,15 @@ fn exercise_clipboard() {
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_err());
     let snapshot = PasteboardSnapshot::take();
     assert!(snapshot.is_complete() && !snapshot.is_empty());
+    assert!(write_text_if_unchanged("multi\0part", snapshot.change_count).is_none());
+    assert_eq!(snapshot.change_count, change_count());
     let (receipt, written) = write_text_if_unchanged(draft, snapshot.change_count).unwrap();
     assert!(written);
     assert_ne!(receipt, snapshot.change_count);
+    assert_eq!(receipt, change_count(), "sequence changed at commit");
     assert!(read_text().as_deref() == Some(draft), "draft write failed");
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_ok());
+    assert_eq!(receipt, change_count(), "sequence changed on readback");
 
     // Direct the paste only to our own hidden edit control. No global key events.
     let field = unsafe {
@@ -239,10 +243,24 @@ fn exercise_clipboard() {
     assert!(pasted == format!("A{draft}Z"), "WM_PASTE failed");
     assert!(undone == "A--Z", "WM_UNDO failed");
 
+    assert_eq!(receipt, change_count(), "sequence changed on paste or undo");
     assert!(restore_if_unchanged(&snapshot, receipt));
     assert!(read_text().as_deref() == Some(saved), "restore failed");
     assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_err());
     assert!(!snapshot.is_complete());
+    // A deliberate copy of the exact draft is a new owner too.
+    let snapshot = PasteboardSnapshot::take();
+    let (receipt, written) = write_text_if_unchanged(draft, snapshot.change_count).unwrap();
+    assert!(written);
+    write_text(draft);
+    assert_ne!(receipt, change_count());
+    assert!(!restore_if_unchanged(&snapshot, receipt));
+    assert!(
+        read_text().as_deref() == Some(draft),
+        "same-text copy was lost"
+    );
+    assert!(unsafe { IsClipboardFormatAvailable(exclusion) }.is_err());
+
     let snapshot = PasteboardSnapshot::take();
     let (receipt, written) = write_text_if_unchanged(draft, snapshot.change_count).unwrap();
     assert!(written);

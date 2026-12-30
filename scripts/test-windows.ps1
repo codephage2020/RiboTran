@@ -174,6 +174,55 @@ public static class RiboTranPanelProbe {
         public int Top;
         public int Right;
         public int Bottom;
+        public int Width { get { return Right - Left; } }
+        public int Height { get { return Bottom - Top; } }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll")]
+    private static extern bool GetUserObjectInformationW(IntPtr desktop, int index, out int value, int size, IntPtr needed);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern bool SystemParametersInfoW(uint action, uint param, out RECT rect, uint flags);
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("dwmapi.dll", PreserveSig = false)]
+    public static extern void DwmFlush();
+
+    public static void RequireInputDesktop() {
+        int active;
+        IntPtr desktop = GetThreadDesktop(GetCurrentThreadId());
+        if (desktop == IntPtr.Zero || !GetUserObjectInformationW(desktop, 6, out active, 4, IntPtr.Zero) || active == 0)
+            throw new InvalidOperationException("Panel test requires an unlocked input desktop (UOI_IO).");
+    }
+
+    public static IntPtr SetDpi(IntPtr context) {
+        IntPtr previous = SetThreadDpiAwarenessContext(context);
+        if (previous == IntPtr.Zero) throw new InvalidOperationException("Cannot set the probe thread DPI context.");
+        return previous;
+    }
+
+    public static RECT WorkArea() {
+        RECT area;
+        if (!SystemParametersInfoW(0x30, 0, out area, 0)) throw new InvalidOperationException("SPI_GETWORKAREA failed.");
+        return area;
+    }
+
+    public static double Scale(IntPtr hwnd) {
+        uint dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0) throw new InvalidOperationException("GetDpiForWindow failed.");
+        return dpi / 96.0;
     }
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr value);
@@ -217,7 +266,9 @@ public static class RiboTranPanelProbe {
             long width = rect.Right - rect.Left;
             long height = rect.Bottom - rect.Top;
             long area = width * height;
-            if (width >= 240 && width <= 1000 && height >= 50 && height <= 900 && area > bestArea) {
+            double scale = GetDpiForWindow(hwnd) / 96.0;
+            if (scale > 0 && width >= 240 * scale && width <= 1000 * scale &&
+                height >= 50 * scale && height <= 900 * scale && area > bestArea) {
                 best = hwnd;
                 bestArea = area;
             }
@@ -240,6 +291,20 @@ public static class RiboTranPanelProbe {
             throw new InvalidOperationException("SetWindowPos(PlaceBelow) failed.");
         }
     }
+
+    private static bool At(IntPtr hwnd, int x, int y) {
+        return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2) == hwnd;
+    }
+
+    public static bool Covered(IntPtr form, IntPtr panel, RECT expected, int inset) {
+        RequireInputDesktop();
+        RECT now = Rect(panel), background = Rect(form);
+        int x = background.Left + inset, y = background.Top + inset;
+        int r = background.Right - inset - 1, b = background.Bottom - inset - 1;
+        return now.Equals(expected) && x < now.Left && y < now.Top && r >= now.Right && b >= now.Bottom &&
+            At(form, x, y) && At(form, r, y) && At(form, x, b) && At(form, r, b) &&
+            At(panel, now.Left + now.Width / 2, now.Top + now.Height / 2);
+    }
 }
 '@
     }
@@ -247,15 +312,20 @@ public static class RiboTranPanelProbe {
     $form = $null
     $bitmap = $null
     $process = $null
+    $previousDpi = $null
     try {
+        [RiboTranPanelProbe]::RequireInputDesktop()
+        # Match GetWindowRect, WinForms and CopyFromScreen in physical pixels.
+        $previousDpi = [RiboTranPanelProbe]::SetDpi([IntPtr]::new(-4)) # PER_MONITOR_AWARE_V2
         $form = New-Object System.Windows.Forms.Form
+        $form.AutoScaleMode = 'None'
         $form.FormBorderStyle = 'None'
         $form.StartPosition = 'Manual'
         $form.ShowInTaskbar = $false
         $form.TopMost = $true
         $form.BackColor = [Drawing.Color]::White
-        $work = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        $form.Bounds = $work
+        # Limit the white backing window to the capture, never the whole screen.
+        $form.Bounds = [Drawing.Rectangle]::new(0, 0, 1, 1)
         $form.Show()
         $form.Refresh()
         [Windows.Forms.Application]::DoEvents()
@@ -275,106 +345,108 @@ public static class RiboTranPanelProbe {
         }
         if ($panel -eq [IntPtr]::Zero) { throw 'The packaged translation panel did not become visible.' }
 
-        # Let the offline dictionary result settle, then center the panel over a pure-white
-        # window. Pixels beyond the rounded panel must remain identical to that background.
-        Start-Sleep -Milliseconds 1800
-        [Windows.Forms.Application]::DoEvents()
-        $rect = [RiboTranPanelProbe]::Rect($panel)
-        [int]$panelLeft = $rect.Left
-        [int]$panelTop = $rect.Top
-        [int]$panelRight = $rect.Right
-        [int]$panelBottom = $rect.Bottom
-        [int]$panelWidth = $panelRight - $panelLeft
-        [int]$panelHeight = $panelBottom - $panelTop
-        [int]$workLeft = $work.Left
-        [int]$workTop = $work.Top
-        [int]$workRight = $work.Right
-        [int]$workBottom = $work.Bottom
-        [int]$workWidth = $work.Width
-        [int]$workHeight = $work.Height
-        [int]$x = $workLeft + [Math]::Max(32, [Math]::Floor(($workWidth - $panelWidth) / 2))
-        [int]$y = $workTop + [Math]::Max(32, [Math]::Floor(($workHeight - $panelHeight) / 2))
-        [RiboTranPanelProbe]::MoveTopmost($panel, $x, $y)
-        [RiboTranPanelProbe]::PlaceBelow($form.Handle, $panel, $workLeft, $workTop, $workWidth, $workHeight)
-        $form.Refresh()
-        Start-Sleep -Milliseconds 800
-        [Windows.Forms.Application]::DoEvents()
-        $rect = [RiboTranPanelProbe]::Rect($panel)
-        [int]$panelLeft = $rect.Left
-        [int]$panelTop = $rect.Top
-        [int]$panelRight = $rect.Right
-        [int]$panelBottom = $rect.Bottom
-
-        [int]$margin = 72
-        [int]$captureX = [Math]::Max($workLeft, $panelLeft - $margin)
-        [int]$captureY = [Math]::Max($workTop, $panelTop - $margin)
-        [int]$right = [Math]::Min($workRight, $panelRight + $margin)
-        [int]$bottom = [Math]::Min($workBottom, $panelBottom + $margin)
-        [int]$captureWidth = $right - $captureX
-        [int]$captureHeight = $bottom - $captureY
-        if ($captureWidth -lt $panelWidth + 96 -or $captureHeight -lt $panelHeight + 96) {
-            throw 'The panel is too close to the desktop edge for a controlled capture.'
-        }
-        $bitmap = New-Object Drawing.Bitmap $captureWidth, $captureHeight
-        $graphics = [Drawing.Graphics]::FromImage($bitmap)
-        try {
-            $graphics.CopyFromScreen($captureX, $captureY, 0, 0, $bitmap.Size)
-        } finally {
-            $graphics.Dispose()
-        }
-
         function Luma([int]$px, [int]$py) {
             $color = $bitmap.GetPixel($px, $py)
             return [double](0.2126 * $color.R + 0.7152 * $color.G + 0.0722 * $color.B)
         }
 
-        [double]$background = Luma 3 3
-        $backgroundSamples = @(
-            [Drawing.Point]::new(3, ($captureHeight - 4)),
-            [Drawing.Point]::new(($captureWidth - 4), 3),
-            [Drawing.Point]::new(($captureWidth - 4), ($captureHeight - 4))
-        )
-        $cornerLumas = @($background) + ($backgroundSamples | ForEach-Object { Luma $_.X $_.Y })
-        foreach ($sampleLuma in $cornerLumas) {
-            if ([Math]::Abs([double]$sampleLuma - $background) -gt 3) {
-                $detail = ($cornerLumas | ForEach-Object { '{0:N1}' -f $_ }) -join ', '
-                throw "The interactive desktop did not produce a uniform controlled background (corner lumas: $detail)."
+        # Retry only the capture setup. A valid frame gets one strict visual check.
+        Start-Sleep -Milliseconds 1800
+        $controlled = $false
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            [RiboTranPanelProbe]::RequireInputDesktop()
+            if ($process.HasExited) { throw 'RiboTran exited before panel capture.' }
+            if ($null -ne $bitmap) { $bitmap.Dispose(); $bitmap = $null }
+            $work = [RiboTranPanelProbe]::WorkArea()
+            $scale = [RiboTranPanelProbe]::Scale($form.Handle)
+            $panelSize = [RiboTranPanelProbe]::Rect($panel)
+            [int]$x = $work.Left + [Math]::Floor(($work.Width - $panelSize.Width) / 2)
+            [int]$y = $work.Top + [Math]::Floor(($work.Height - $panelSize.Height) / 2)
+            [int]$margin = [Math]::Round(72 * $scale)
+            [int]$captureX = [Math]::Max($work.Left, $x - $margin)
+            [int]$captureY = [Math]::Max($work.Top, $y - $margin)
+            [int]$captureWidth = [Math]::Min($work.Right, $x + $panelSize.Width + $margin) - $captureX
+            [int]$captureHeight = [Math]::Min($work.Bottom, $y + $panelSize.Height + $margin) - $captureY
+            if ($captureWidth -lt $panelSize.Width + 96 * $scale -or $captureHeight -lt $panelSize.Height + 96 * $scale) {
+                throw 'The panel is too close to the desktop edge for a controlled capture.'
             }
-        }
-        if ($background -lt 245) {
-            $detail = ($cornerLumas | ForEach-Object { '{0:N1}' -f $_ }) -join ', '
-            throw "The controlled white window was not visible in the desktop capture (corner lumas: $detail)."
-        }
+            [RiboTranPanelProbe]::MoveTopmost($panel, $x, $y)
+            [RiboTranPanelProbe]::PlaceBelow($form.Handle, $panel, $captureX, $captureY, $captureWidth, $captureHeight)
+            $form.Refresh()
+            [Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 240
+            [Windows.Forms.Application]::DoEvents()
+            [RiboTranPanelProbe]::DwmFlush()
 
-        [int]$left = $panelLeft - $captureX
-        [int]$top = $panelTop - $captureY
-        [int]$right = $panelRight - $captureX
-        [int]$bottom = $panelBottom - $captureY
+            [int]$inset = [Math]::Round(3 * $scale)
+            $rect = [RiboTranPanelProbe]::Rect($panel)
+            $back = [RiboTranPanelProbe]::Rect($form.Handle)
+            $reason = 'The panel or white backdrop moved, changed DPI or was obstructed.'
+            if ($rect.Left -ne $x -or $rect.Top -ne $y -or $rect.Width -ne $panelSize.Width -or
+                $rect.Height -ne $panelSize.Height -or $back.Left -ne $captureX -or $back.Top -ne $captureY -or
+                $back.Width -ne $captureWidth -or $back.Height -ne $captureHeight -or
+                [RiboTranPanelProbe]::Scale($form.Handle) -ne $scale -or
+                ![RiboTranPanelProbe]::Covered($form.Handle, $panel, $rect, $inset)) { continue }
+
+            $bitmap = New-Object Drawing.Bitmap $captureWidth, $captureHeight
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $graphics.CopyFromScreen($captureX, $captureY, 0, 0, $bitmap.Size)
+            } finally {
+                $graphics.Dispose()
+            }
+            if (![RiboTranPanelProbe]::Covered($form.Handle, $panel, $rect, $inset) -or
+                ![RiboTranPanelProbe]::Rect($form.Handle).Equals($back) -or
+                [RiboTranPanelProbe]::Scale($form.Handle) -ne $scale) { continue }
+
+            $background = Luma $inset $inset
+            $cornerLumas = @(
+                $background
+                Luma $inset ($captureHeight - 1 - $inset)
+                Luma ($captureWidth - 1 - $inset) $inset
+                Luma ($captureWidth - 1 - $inset) ($captureHeight - 1 - $inset)
+            )
+            $detail = ($cornerLumas | ForEach-Object { '{0:N1}' -f $_ }) -join ', '
+            $reason = "White backdrop not visible or uniform (corner lumas: $detail)."
+            if ($background -lt 245 -or @($cornerLumas | Where-Object { [Math]::Abs($_ - $background) -gt 3 }).Count) { continue }
+            $controlled = $true
+            break
+        }
+        if (!$controlled) { throw "No controlled panel capture after five attempts. $reason" }
+
+        [int]$left = $rect.Left - $captureX
+        [int]$top = $rect.Top - $captureY
+        [int]$right = $rect.Right - $captureX
+        [int]$bottom = $rect.Bottom - $captureY
+        [int]$inner = [Math]::Round(2 * $scale)
+        [int]$outer = [Math]::Round(4 * $scale)
+        [int]$edge = [Math]::Round(10 * $scale)
+        [int]$padding = [Math]::Round(6 * $scale)
         # Uniform white is also what a missing, invisible or crashed panel looks like.
         $visible = 0
-        for ($py = $top + 6; $py -lt $bottom - 6 -and $visible -lt 12; $py += 4) {
-            for ($px = $left + 6; $px -lt $right - 6 -and $visible -lt 12; $px += 4) {
+        for ($py = $top + $padding; $py -lt $bottom - $padding -and $visible -lt 12; $py += $outer) {
+            for ($px = $left + $padding; $px -lt $right - $padding -and $visible -lt 12; $px += $outer) {
                 if ((Luma $px $py) -lt 190) { $visible += 1 }
             }
         }
         if ($process.HasExited -or $visible -lt 12) { throw 'The packaged panel has no visible content.' }
         $inside = @(
-            [Drawing.Point]::new(($left + 2), ($top + 2)),
-            [Drawing.Point]::new(($right - 3), ($top + 2)),
-            [Drawing.Point]::new(($left + 2), ($bottom - 3)),
-            [Drawing.Point]::new(($right - 3), ($bottom - 3))
+            [Drawing.Point]::new(($left + $inner), ($top + $inner)),
+            [Drawing.Point]::new(($right - 1 - $inner), ($top + $inner)),
+            [Drawing.Point]::new(($left + $inner), ($bottom - 1 - $inner)),
+            [Drawing.Point]::new(($right - 1 - $inner), ($bottom - 1 - $inner))
         )
         $outside = @(
-            [Drawing.Point]::new(($left - 4), ($top - 4)),
-            [Drawing.Point]::new(($right + 3), ($top - 4)),
-            [Drawing.Point]::new(($left - 4), ($bottom + 3)),
-            [Drawing.Point]::new(($right + 3), ($bottom + 3))
+            [Drawing.Point]::new(($left - $outer), ($top - $outer)),
+            [Drawing.Point]::new(($right - 1 + $outer), ($top - $outer)),
+            [Drawing.Point]::new(($left - $outer), ($bottom - 1 + $outer)),
+            [Drawing.Point]::new(($right - 1 + $outer), ($bottom - 1 + $outer))
         )
         $edges = @(
-            [Drawing.Point]::new([Math]::Floor(($left + $right) / 2), ($top - 10)),
-            [Drawing.Point]::new([Math]::Floor(($left + $right) / 2), ($bottom + 9)),
-            [Drawing.Point]::new(($left - 10), [Math]::Floor(($top + $bottom) / 2)),
-            [Drawing.Point]::new(($right + 9), [Math]::Floor(($top + $bottom) / 2))
+            [Drawing.Point]::new([Math]::Floor(($left + $right) / 2), ($top - $edge)),
+            [Drawing.Point]::new([Math]::Floor(($left + $right) / 2), ($bottom - 1 + $edge)),
+            [Drawing.Point]::new(($left - $edge), [Math]::Floor(($top + $bottom) / 2)),
+            [Drawing.Point]::new(($right - 1 + $edge), [Math]::Floor(($top + $bottom) / 2))
         )
 
         function MaxDarkening([Drawing.Point[]]$Points) {
@@ -403,10 +475,14 @@ public static class RiboTranPanelProbe {
         try {
             Stop-TestProcess $process
         } finally {
-            if ($null -ne $bitmap) { $bitmap.Dispose() }
-            if ($null -ne $form) {
-                $form.Close()
-                $form.Dispose()
+            try {
+                if ($null -ne $bitmap) { $bitmap.Dispose() }
+                if ($null -ne $form) {
+                    $form.Close()
+                    $form.Dispose()
+                }
+            } finally {
+                if ($null -ne $previousDpi) { [void][RiboTranPanelProbe]::SetDpi($previousDpi) }
             }
         }
     }
