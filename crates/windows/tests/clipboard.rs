@@ -7,41 +7,132 @@ use ribotran_windows::pasteboard::{
     PasteboardSnapshot, change_count, read_text, restore_if_unchanged, write_text,
     write_text_if_unchanged,
 };
-use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Security::{
+    ACL, ACL_REVISION, AddAccessAllowedAce, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS,
     DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetProcessWindowStation,
-    GetThreadDesktop, GetUserObjectInformationW, SetProcessWindowStation, SetThreadDesktop,
-    UOI_FLAGS, USEROBJECTFLAGS,
+    GetThreadDesktop, GetUserObjectInformationW, HWINSTA, SetProcessWindowStation,
+    SetThreadDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
 use windows::Win32::UI::Controls::{EM_SETSEL, WC_EDITW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CWF_CREATE_ONLY, CreateWindowExW, DestroyWindow, GetWindowTextW, HWND_MESSAGE, SendMessageW,
     WINDOW_EX_STYLE, WINSTA_ACCESSCLIPBOARD, WINSTA_ACCESSGLOBALATOMS, WINSTA_CREATEDESKTOP,
     WINSTA_READATTRIBUTES, WM_PASTE, WM_UNDO, WS_CHILD, WSF_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{GUID, HSTRING, Owned, PCWSTR, w};
+
+const STATION_ACCESS: u32 = (WINSTA_ACCESSCLIPBOARD
+    | WINSTA_ACCESSGLOBALATOMS
+    | WINSTA_CREATEDESKTOP
+    | WINSTA_READATTRIBUTES) as u32;
+
+fn private_station() -> HWINSTA {
+    // A null security descriptor grants everyone full access to the new station.
+    // Limit it to the test account, without inheritable handles or switch rights.
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .expect("OpenProcessToken(TOKEN_QUERY)");
+    let token = unsafe { Owned::new(token) };
+    #[repr(C)]
+    #[derive(Default)]
+    struct User {
+        info: TOKEN_USER,
+        sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
+    }
+    let mut user = User::default();
+    let mut used = 0;
+    let mut acl_storage = [0u32; 32];
+    let acl = acl_storage.as_mut_ptr().cast::<ACL>();
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let sd = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+    unsafe {
+        GetTokenInformation(
+            *token,
+            TokenUser,
+            Some((&raw mut user).cast()),
+            size_of::<User>() as u32,
+            &mut used,
+        )
+        .expect("GetTokenInformation(TokenUser)");
+        InitializeAcl(acl, size_of_val(&acl_storage) as u32, ACL_REVISION)
+            .expect("InitializeAcl(station)");
+        AddAccessAllowedAce(acl, ACL_REVISION, STATION_ACCESS, user.info.User.Sid)
+            .expect("AddAccessAllowedAce(station)");
+        InitializeSecurityDescriptor(sd, 1).expect("InitializeSecurityDescriptor(station)");
+        SetSecurityDescriptorDacl(sd, true, Some(acl), false)
+            .expect("SetSecurityDescriptorDacl(station)");
+    }
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        ..Default::default()
+    };
+    let create = |name| unsafe {
+        CreateWindowStationW(name, CWF_CREATE_ONLY, STATION_ACCESS, Some(&security))
+    };
+    // A null name is derived from the logon session. Other applications can
+    // already own it. Never reopen that station, even on an unlocked desktop.
+    match create(PCWSTR::null()) {
+        Ok(station) => return station,
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        Err(e) => panic!("CreateWindowStationW(session, CWF_CREATE_ONLY): {e:?}"),
+    }
+    // Explicit names may be denied by Windows. Only retry name collisions.
+    for _ in 0..3 {
+        let guid = GUID::new().expect("CoCreateGuid(window station)");
+        let name = HSTRING::from(format!("RiboTranClipboard-{guid:?}"));
+        match create(PCWSTR(name.as_ptr())) {
+            Ok(station) => return station,
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => continue,
+            Err(e) => panic!(
+                "CreateWindowStationW(unique, CWF_CREATE_ONLY) after session name collision: {e:?}"
+            ),
+        }
+    }
+    panic!("CreateWindowStationW: all three unique names collided");
+}
+
+fn object_name(object: HANDLE) -> String {
+    let mut name = [0u16; 256];
+    unsafe {
+        GetUserObjectInformationW(
+            object,
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            size_of_val(&name) as u32,
+            None,
+        )
+        .expect("GetUserObjectInformationW(UOI_NAME)");
+    }
+    let len = name
+        .iter()
+        .position(|&c| c == 0)
+        .expect("unterminated object name");
+    assert!(len > 0, "missing station or desktop name");
+    String::from_utf16(&name[..len]).expect("invalid station or desktop name")
+}
 
 #[test]
-fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
-    // Request a new system-named station with no desktop switching rights.
-    // Fail before any clipboard operation if isolation is unavailable.
-    let original_station = unsafe { GetProcessWindowStation()? };
-    let original_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId())? };
-    let station = unsafe {
-        CreateWindowStationW(
-            PCWSTR::null(),
-            CWF_CREATE_ONLY,
-            (WINSTA_ACCESSCLIPBOARD
-                | WINSTA_ACCESSGLOBALATOMS
-                | WINSTA_CREATEDESKTOP
-                | WINSTA_READATTRIBUTES) as u32,
-            None,
-        )?
-    };
-    unsafe { SetProcessWindowStation(station)? };
+fn isolated_native_paste_undo_and_restore() {
+    let original_station =
+        unsafe { GetProcessWindowStation() }.expect("GetProcessWindowStation(original)");
+    let thread = unsafe { GetCurrentThreadId() };
+    let original_desktop = unsafe { GetThreadDesktop(thread) }.expect("GetThreadDesktop(original)");
+    let station = private_station();
+    let expected = object_name(HANDLE(station.0));
+    assert!(
+        !expected.eq_ignore_ascii_case(&object_name(HANDLE(original_station.0))),
+        "test station must differ from the original station"
+    );
+    unsafe { SetProcessWindowStation(station) }.expect("SetProcessWindowStation(private)");
     let desktop = unsafe {
         CreateDesktopW(
             w!("RiboTranClipboardTest"),
@@ -50,10 +141,20 @@ fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
             DESKTOP_CONTROL_FLAGS::default(),
             DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0,
             None,
-        )?
-    };
-    unsafe { SetThreadDesktop(desktop)? };
-    let current = unsafe { GetProcessWindowStation()? };
+        )
+    }
+    .expect("CreateDesktopW(private)");
+    unsafe { SetThreadDesktop(desktop) }.expect("SetThreadDesktop(private)");
+    let current = unsafe { GetProcessWindowStation() }.expect("GetProcessWindowStation(private)");
+    let active = unsafe { GetThreadDesktop(thread) }.expect("GetThreadDesktop(private)");
+    assert!(
+        object_name(HANDLE(current.0)) == expected,
+        "unexpected process station"
+    );
+    assert!(
+        object_name(HANDLE(active.0)) == "RiboTranClipboardTest",
+        "unexpected thread desktop"
+    );
     let mut flags = USEROBJECTFLAGS::default();
     unsafe {
         GetUserObjectInformationW(
@@ -62,11 +163,25 @@ fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
             Some((&raw mut flags).cast()),
             size_of::<USEROBJECTFLAGS>() as u32,
             None,
-        )?;
+        )
+        .expect("GetUserObjectInformationW(UOI_FLAGS)");
     }
     assert_ne!(current, original_station);
     assert_eq!(flags.dwFlags & WSF_VISIBLE as u32, 0);
 
+    let outcome = std::panic::catch_unwind(exercise_clipboard);
+    unsafe {
+        SetProcessWindowStation(original_station).expect("SetProcessWindowStation(restore)");
+        SetThreadDesktop(original_desktop).expect("SetThreadDesktop(restore)");
+        CloseDesktop(desktop).expect("CloseDesktop(private)");
+        CloseWindowStation(station).expect("CloseWindowStation(private)");
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn exercise_clipboard() {
     let initial = PasteboardSnapshot::take();
     assert!(initial.is_empty() && initial.is_complete());
     let exclusion =
@@ -100,8 +215,9 @@ fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
             None,
             None,
             None,
-        )?
-    };
+        )
+    }
+    .expect("CreateWindowExW(private edit control)");
     let contents = || {
         let mut text = [0; 128];
         let len = unsafe { GetWindowTextW(field, &mut text) };
@@ -111,10 +227,12 @@ fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
         SendMessageW(field, EM_SETSEL, Some(WPARAM(1)), Some(LPARAM(3)));
         SendMessageW(field, WM_PASTE, None, None);
     }
-    assert_eq!(contents(), format!("A{draft}Z"));
+    let pasted = contents();
     unsafe { SendMessageW(field, WM_UNDO, None, None) };
-    assert_eq!(contents(), "A--Z");
-    unsafe { DestroyWindow(field)? };
+    let undone = contents();
+    unsafe { DestroyWindow(field) }.expect("DestroyWindow(private edit control)");
+    assert_eq!(pasted, format!("A{draft}Z"));
+    assert_eq!(undone, "A--Z");
 
     assert!(restore_if_unchanged(&snapshot, receipt));
     assert_eq!(read_text().as_deref(), Some(saved));
@@ -129,12 +247,4 @@ fn isolated_native_paste_undo_and_restore() -> windows::core::Result<()> {
     assert_eq!(read_text().as_deref(), Some("newer copy"));
     assert!(restore_if_unchanged(&initial, change_count()));
     assert!(read_text().is_none());
-
-    unsafe {
-        SetProcessWindowStation(original_station)?;
-        SetThreadDesktop(original_desktop)?;
-        CloseDesktop(desktop)?;
-        CloseWindowStation(station)?;
-    }
-    Ok(())
 }
