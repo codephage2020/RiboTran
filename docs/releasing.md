@@ -32,7 +32,7 @@ node --test scripts/test-stage-release.cjs
 RIBOTRAN_BUILD_DIR="$PWD/build/review-macos" python3 -B scripts/release.py verify build/dist --mode local
 ```
 
-Windows 使用已登录、解锁的 x64 桌面，准备系统 OCR 语言包和语音。用 PowerShell 5.1 或 7 验证可信的本地 ZIP。[测试脚本](../scripts/test-windows.ps1)解压后用临时配置验证本机限制、查词、术语、回复、Markdown 导出、OCR 和 WAV。最后主屏短暂出现白底与浮窗，请保持无遮挡。
+Windows 使用已登录、解锁的 x64 桌面，准备系统 OCR 语言包和语音。用 PowerShell 5.1 或 7 验证可信的本地 ZIP。[测试脚本](../scripts/test-windows.ps1)解压后用临时配置验证本机限制、查词、术语、回复、Markdown 导出、OCR 和 WAV。最后主屏短暂出现白底与浮窗，请保持无遮挡。取景受阻时脚本会从屏幕中心移到四角，最多尝试五个位置。首个背景合格的画面用于检查浮窗内容和四角透明度。日志中的 `Panel capture` 给出取景位置序号、缩放比例和检查结果。
 
 ```powershell
 .\scripts\test-windows.ps1 -Zip .\build\dist\RiboTran-0.1.0-Windows-x64-local.zip

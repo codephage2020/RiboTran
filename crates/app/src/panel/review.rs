@@ -77,6 +77,10 @@ impl PanelView {
             .font_family(theme.ui_font.clone())
             .text_color(theme.text_primary)
             .on_children_prepainted(|_, window, cx| accessible::publish(window, cx, false))
+            // Keep initial focus on the preview. Tab traverses the visible
+            // buttons here instead of changing the underlying writing action.
+            .on_action(cx.listener(|_, _: &NextAction, window, _| window.focus_next()))
+            .on_action(cx.listener(|_, _: &PreviousAction, window, _| window.focus_prev()))
             .on_action(cx.listener(|this, _: &HidePanel, _, cx| {
                 this.model.update(cx, |s, cx| s.hide_panel(cx))
             }))
@@ -122,6 +126,7 @@ impl PanelView {
                             "icons/close.svg",
                             "关闭并保留原文  Esc",
                         )
+                        .keyboard()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.model.update(cx, |s, cx| s.hide_panel(cx))
                         })),
@@ -164,6 +169,7 @@ impl PanelView {
                     .px(px(FRAME))
                     .child(
                         TextButton::new("review-copy", if copied { "已复制" } else { "复制草稿" })
+                            .keyboard()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.model.update(cx, |s, cx| s.copy_draft(cx))
                             })),
@@ -183,6 +189,7 @@ impl PanelView {
                                     },
                                 )
                                 .variant(TextButtonVariant::Control)
+                                .keyboard()
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.model.update(cx, |s, cx| s.keep_original(cx));
@@ -196,7 +203,13 @@ impl PanelView {
                                         "review-confirm",
                                         format!("替换选区  {PRIMARY_MOD}↵"),
                                     )
+                                    .accessible_label(if cfg!(target_os = "macos") {
+                                        "替换选区，快捷键 Command 加回车"
+                                    } else {
+                                        "替换选区，快捷键 Control 加回车"
+                                    })
                                     .variant(TextButtonVariant::Primary)
+                                    .keyboard()
                                     .on_click(cx.listener(move |this, _, _, cx| confirm(this, cx))),
                                 )
                             }),

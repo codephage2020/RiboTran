@@ -176,6 +176,9 @@ public static class RiboTranPanelProbe {
         public int Bottom;
         public int Width { get { return Right - Left; } }
         public int Height { get { return Bottom - Top; } }
+        public RECT(int x, int y, int width, int height) {
+            Left = x; Top = y; Right = x + width; Bottom = y + height;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -296,14 +299,18 @@ public static class RiboTranPanelProbe {
         return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2) == hwnd;
     }
 
-    public static bool Covered(IntPtr form, IntPtr panel, RECT expected, int inset) {
+    public static string CaptureIssue(IntPtr form, IntPtr panel, RECT expected, RECT backdrop,
+                                      int inset, double scale, double panelScale) {
         RequireInputDesktop();
+        if (Scale(form) != scale || Scale(panel) != panelScale) return "DPI changed";
         RECT now = Rect(panel), background = Rect(form);
+        if (!now.Equals(expected) || !background.Equals(backdrop)) return "panel or backdrop moved or resized";
         int x = background.Left + inset, y = background.Top + inset;
         int r = background.Right - inset - 1, b = background.Bottom - inset - 1;
-        return now.Equals(expected) && x < now.Left && y < now.Top && r >= now.Right && b >= now.Bottom &&
-            At(form, x, y) && At(form, r, y) && At(form, x, b) && At(form, r, b) &&
-            At(panel, now.Left + now.Width / 2, now.Top + now.Height / 2);
+        if (x >= now.Left || y >= now.Top || r < now.Right || b < now.Bottom) return "backdrop too small";
+        if (!At(form, x, y) || !At(form, r, y) || !At(form, x, b) || !At(form, r, b) ||
+            !At(panel, now.Left + now.Width / 2, now.Top + now.Height / 2)) return "panel or backdrop obstructed";
+        return null;
     }
 }
 '@
@@ -359,17 +366,28 @@ public static class RiboTranPanelProbe {
             if ($null -ne $bitmap) { $bitmap.Dispose(); $bitmap = $null }
             $work = [RiboTranPanelProbe]::WorkArea()
             $scale = [RiboTranPanelProbe]::Scale($form.Handle)
+            $panelScale = [RiboTranPanelProbe]::Scale($panel)
+            $label = 'Panel capture {0}/5 at {1:0.##}%' -f $attempt, (100 * $scale)
             $panelSize = [RiboTranPanelProbe]::Rect($panel)
-            [int]$x = $work.Left + [Math]::Floor(($work.Width - $panelSize.Width) / 2)
-            [int]$y = $work.Top + [Math]::Floor(($work.Height - $panelSize.Height) / 2)
-            [int]$margin = [Math]::Round(72 * $scale)
-            [int]$captureX = [Math]::Max($work.Left, $x - $margin)
-            [int]$captureY = [Math]::Max($work.Top, $y - $margin)
-            [int]$captureWidth = [Math]::Min($work.Right, $x + $panelSize.Width + $margin) - $captureX
-            [int]$captureHeight = [Math]::Min($work.Bottom, $y + $panelSize.Height + $margin) - $captureY
-            if ($captureWidth -lt $panelSize.Width + 96 * $scale -or $captureHeight -lt $panelSize.Height + 96 * $scale) {
-                throw 'The panel is too close to the desktop edge for a controlled capture.'
+            [int]$spaceX = [Math]::Floor(($work.Width - $panelSize.Width) / 2)
+            [int]$spaceY = [Math]::Floor(($work.Height - $panelSize.Height) / 2)
+            if ([Math]::Min($spaceX, $spaceY) -lt [Math]::Ceiling(48 * $scale)) {
+                throw "$label - insufficient room for 48 DIP on each side."
             }
+            [int]$margin = [Math]::Round(72 * $scale)
+            $marginX = [Math]::Min($margin, $spaceX)
+            $marginY = [Math]::Min($margin, $spaceY)
+            # Center, then top left, top right, bottom left and bottom right.
+            [int]$x = $work.Left + $spaceX
+            [int]$y = $work.Top + $spaceY
+            if ($attempt -gt 1) {
+                $x = if ($attempt -in 2,4) { $work.Left + $marginX } else { $work.Right - $panelSize.Width - $marginX }
+                $y = if ($attempt -in 2,3) { $work.Top + $marginY } else { $work.Bottom - $panelSize.Height - $marginY }
+            }
+            [int]$captureX = $x - $marginX
+            [int]$captureY = $y - $marginY
+            [int]$captureWidth = $panelSize.Width + 2 * $marginX
+            [int]$captureHeight = $panelSize.Height + 2 * $marginY
             [RiboTranPanelProbe]::MoveTopmost($panel, $x, $y)
             [RiboTranPanelProbe]::PlaceBelow($form.Handle, $panel, $captureX, $captureY, $captureWidth, $captureHeight)
             $form.Refresh()
@@ -379,14 +397,10 @@ public static class RiboTranPanelProbe {
             [RiboTranPanelProbe]::DwmFlush()
 
             [int]$inset = [Math]::Round(3 * $scale)
-            $rect = [RiboTranPanelProbe]::Rect($panel)
-            $back = [RiboTranPanelProbe]::Rect($form.Handle)
-            $reason = 'The panel or white backdrop moved, changed DPI or was obstructed.'
-            if ($rect.Left -ne $x -or $rect.Top -ne $y -or $rect.Width -ne $panelSize.Width -or
-                $rect.Height -ne $panelSize.Height -or $back.Left -ne $captureX -or $back.Top -ne $captureY -or
-                $back.Width -ne $captureWidth -or $back.Height -ne $captureHeight -or
-                [RiboTranPanelProbe]::Scale($form.Handle) -ne $scale -or
-                ![RiboTranPanelProbe]::Covered($form.Handle, $panel, $rect, $inset)) { continue }
+            $rect = [RiboTranPanelProbe+RECT]::new($x, $y, $panelSize.Width, $panelSize.Height)
+            $back = [RiboTranPanelProbe+RECT]::new($captureX, $captureY, $captureWidth, $captureHeight)
+            $reason = [RiboTranPanelProbe]::CaptureIssue($form.Handle, $panel, $rect, $back, $inset, $scale, $panelScale)
+            if ($reason) { Write-Host "$label - $reason before capture."; continue }
 
             $bitmap = New-Object Drawing.Bitmap $captureWidth, $captureHeight
             $graphics = [Drawing.Graphics]::FromImage($bitmap)
@@ -395,9 +409,8 @@ public static class RiboTranPanelProbe {
             } finally {
                 $graphics.Dispose()
             }
-            if (![RiboTranPanelProbe]::Covered($form.Handle, $panel, $rect, $inset) -or
-                ![RiboTranPanelProbe]::Rect($form.Handle).Equals($back) -or
-                [RiboTranPanelProbe]::Scale($form.Handle) -ne $scale) { continue }
+            $reason = [RiboTranPanelProbe]::CaptureIssue($form.Handle, $panel, $rect, $back, $inset, $scale, $panelScale)
+            if ($reason) { Write-Host "$label - $reason during capture."; continue }
 
             $background = Luma $inset $inset
             $cornerLumas = @(
@@ -406,13 +419,16 @@ public static class RiboTranPanelProbe {
                 Luma ($captureWidth - 1 - $inset) $inset
                 Luma ($captureWidth - 1 - $inset) ($captureHeight - 1 - $inset)
             )
-            $detail = ($cornerLumas | ForEach-Object { '{0:N1}' -f $_ }) -join ', '
-            $reason = "White backdrop not visible or uniform (corner lumas: $detail)."
-            if ($background -lt 245 -or @($cornerLumas | Where-Object { [Math]::Abs($_ - $background) -gt 3 }).Count) { continue }
+            if ($background -lt 245 -or @($cornerLumas | Where-Object { [Math]::Abs($_ - $background) -gt 3 }).Count) {
+                $reason = 'white backdrop not visible or uniform'
+                Write-Host "$label - $reason."
+                continue
+            }
+            Write-Host "$label - controlled background verified."
             $controlled = $true
             break
         }
-        if (!$controlled) { throw "No controlled panel capture after five attempts. $reason" }
+        if (!$controlled) { throw "$label - no controlled panel capture after five attempts ($reason)." }
 
         [int]$left = $rect.Left - $captureX
         [int]$top = $rect.Top - $captureY

@@ -120,7 +120,7 @@ impl TextButton {
     }
 
     /// GPUI dispatches Enter and Space to the focused click listener.
-    /// Opt in only in settings, where Tab is reserved for focus traversal.
+    /// Opt in on views where Tab moves focus between controls.
     pub fn keyboard(mut self) -> Self {
         self.keyboard = true;
         self
@@ -258,8 +258,8 @@ impl RenderOnce for TextButton {
             .when_some(on_click.filter(|_| !disabled), |el, handler| {
                 el.cursor_pointer()
                     .when(keyboard, |el| {
-                        el.tab_index(0)
-                            .focus(|s| s.border_2().border_color(t.accent))
+                        let ring = if primary { t.selected_ink } else { t.accent };
+                        el.tab_index(0).focus(|s| s.border_2().border_color(ring))
                     })
                     .hover(move |s| {
                         if primary || selected || large {

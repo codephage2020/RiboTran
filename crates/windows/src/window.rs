@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -79,12 +79,15 @@ pub fn configure_panel(window: *mut c_void) {
             &disabled as *const _ as *const c_void,
             size_of::<windows::core::BOOL>() as u32,
         );
-        let corners = DWMWCP_ROUND;
+        // GPUI paints the rounded panel into a transparent surface. Forcing
+        // system corners adds a rectangular DWM shadow around that surface,
+        // even with non-client rendering disabled.
+        let policy = DWMNCRP_DISABLED;
         let _ = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corners as *const _ as *const c_void,
-            size_of_val(&corners) as u32,
+            DWMWA_NCRENDERING_POLICY,
+            &policy as *const _ as *const c_void,
+            size_of_val(&policy) as u32,
         );
     }
 }
