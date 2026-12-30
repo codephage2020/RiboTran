@@ -84,15 +84,15 @@ fn stage_paste<S>(
     Some((owned, written && verify_and_send(owned)))
 }
 
-/// Keep the snapshot for a retry if the clipboard is temporarily locked.
-/// A later user copy always supersedes it.
+/// The platform can advance the receipt only to a generation it acquired
+/// itself while restoring. A subsequent user copy supersedes that receipt.
 fn restore_pending<S>(
     pending: &mut Option<(S, isize)>,
     count: impl Fn() -> isize,
-    restore: impl FnOnce(&S, isize) -> bool,
+    restore: impl FnOnce(&S, &mut isize) -> bool,
 ) -> Option<isize> {
-    let (snapshot, expected) = pending.as_ref()?;
-    let restored = count() == *expected && restore(snapshot, *expected);
+    let (snapshot, expected) = pending.as_mut()?;
+    let restored = count() == *expected && restore(snapshot, expected);
     let current = count();
     if restored || current != *expected {
         *pending = None;
@@ -111,6 +111,10 @@ impl AppState {
         improved: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        #[cfg(target_os = "macos")]
+        if !keys::can_post_events() {
+            return false;
+        }
         let attempt = stage_paste(
             &mut self.clipboard_restore,
             pasteboard::change_count(),
@@ -129,7 +133,7 @@ impl AppState {
                 pasteboard::read_text().as_deref() == Some(improved)
                     && target_current(pid, target)
                     && pasteboard::change_count() == expected
-                    && keys::send_command_v()
+                    && keys::send_command_v(pid)
             },
         );
         let Some((expected, sent)) = attempt else {
@@ -139,27 +143,24 @@ impl AppState {
         self.clipboard_echo = Some((improved.to_string(), Instant::now()));
         if !sent {
             self.restore_pasteboard();
-            if self.clipboard_restore.is_none() {
-                return false;
-            }
         }
+        let Some(mut receipt) = self.clipboard_restore.as_ref().map(|(_, n)| *n) else {
+            return sent;
+        };
         cx.spawn(async move |this, cx| {
             for delay in [if sent { 800 } else { 100 }, 200, 400] {
                 Timer::after(Duration::from_millis(delay)).await;
-                let retry = this.update(cx, |state, _| {
-                    if state
-                        .clipboard_restore
-                        .as_ref()
-                        .is_none_or(|(_, count)| *count != expected)
-                    {
-                        return false;
+                let next = this.update(cx, |state, _| {
+                    if state.clipboard_restore.as_ref()?.1 != receipt {
+                        return None;
                     }
                     state.restore_pasteboard();
-                    state.clipboard_restore.is_some()
+                    state.clipboard_restore.as_ref().map(|(_, count)| *count)
                 });
-                if !retry.unwrap_or(false) {
+                let Ok(Some(owned)) = next else {
                     break;
-                }
+                };
+                receipt = owned;
             }
         })
         .detach();
@@ -170,7 +171,10 @@ impl AppState {
         if let Some(count) = restore_pending(
             &mut self.clipboard_restore,
             pasteboard::change_count,
-            pasteboard::restore_if_unchanged,
+            #[cfg(target_os = "macos")]
+            pasteboard::restore_staged,
+            #[cfg(not(target_os = "macos"))]
+            |snapshot, expected| pasteboard::restore_if_unchanged(snapshot, *expected),
         ) {
             self.clipboard_seen = count;
         }
@@ -309,7 +313,7 @@ impl AppState {
                         "请检查原文 · 替换结果未确认".into()
                     };
                 }
-                status == Replacement::Unsupported
+                status == Replacement::NeedsPaste
             };
             #[cfg(not(target_os = "macos"))]
             let paste_allowed = true;
@@ -466,13 +470,49 @@ mod tests {
                 &mut pending,
                 || current.get(),
                 |snapshot, generation| {
-                    assert_eq!((*snapshot, generation), ("original", 9));
+                    assert_eq!((*snapshot, *generation), ("original", 9));
                     current.set(10);
                     true
                 },
             );
             assert_eq!(result, Some(10));
             assert_eq!(pending, None);
+        }
+    }
+
+    #[test]
+    fn failed_restore_keeps_only_an_explicitly_acquired_generation() {
+        use std::cell::Cell;
+        for user_copy in [false, true] {
+            let current = Cell::new(9);
+            let mut pending = Some(("original", 9));
+            let first = restore_pending(
+                &mut pending,
+                || current.get(),
+                |_, receipt| {
+                    // Clearing succeeded, but writing the snapshot failed.
+                    *receipt = 10;
+                    current.set(if user_copy { 11 } else { 10 });
+                    false
+                },
+            );
+            assert_eq!(first, None);
+            if user_copy {
+                assert!(pending.is_none());
+                continue;
+            }
+            assert_eq!(pending, Some(("original", 10)));
+            let second = restore_pending(
+                &mut pending,
+                || current.get(),
+                |snapshot, receipt| {
+                    assert_eq!((*snapshot, *receipt), ("original", 10));
+                    current.set(11);
+                    true
+                },
+            );
+            assert_eq!(second, Some(11));
+            assert!(pending.is_none());
         }
     }
 

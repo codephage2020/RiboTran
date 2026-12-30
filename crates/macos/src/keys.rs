@@ -23,8 +23,30 @@ pub fn send_command_c() -> bool {
     send_command_key(KEY_C)
 }
 
-pub fn send_command_v() -> bool {
-    send_command_key(KEY_V)
+pub fn can_post_events() -> bool {
+    objc2_core_graphics::CGPreflightPostEventAccess()
+}
+
+/// Direct a reviewed paste to the original host, even if the frontmost
+/// application changes between checking the selection and posting the keys.
+pub fn send_command_v(pid: i32) -> bool {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState);
+    let key = |down| CGEvent::new_keyboard_event(source.as_deref(), KEY_V, down);
+    let (Some(down), Some(up)) = (key(true), key(false)) else {
+        return false;
+    };
+    if pid <= 0
+        || !can_post_events()
+        || secure_input_enabled()
+        || crate::app::frontmost_pid() != Some(pid)
+    {
+        return false;
+    }
+    for event in [down, up] {
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        CGEvent::post_to_pid(pid, Some(&event));
+    }
+    true
 }
 
 /// Whether the system is in secure input mode; keyboard events must not be synthesized while

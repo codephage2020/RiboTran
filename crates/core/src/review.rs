@@ -46,7 +46,7 @@ fn checklist(original: &str, edited: &str) -> String {
         .map(|(name, _)| *name)
         .collect();
     if labels.is_empty() {
-        "请核对人名、时间和承诺后再替换".into()
+        "请核对人名、时间和承诺".into()
     } else {
         format!("请核对{}", labels.join("、"))
     }
@@ -127,6 +127,13 @@ fn differences(a: &str, b: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_hint_also_works_in_copy_only_previews() {
+        let changes = Changes::compare("We is ready.", "We are ready.");
+        assert_eq!(changes.hint, "请核对人名、时间和承诺");
+    }
+
     #[test]
     fn checks_changes_to_amounts_owners_negation_modality_and_times_together() {
         let changes = Changes::compare(

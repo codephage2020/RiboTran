@@ -43,11 +43,17 @@ pub(super) fn markdown(text: &str) -> Result<Markup, DocumentError> {
     };
     // Drain the tree iteratively, including on deeply nested lists and quotes.
     let mut stack = vec![root];
+    let mut protected = HtmlProtection::default();
     while let Some(mut node) = stack.pop() {
         let mut kind = match &node {
             Node::Paragraph(_) | Node::TableCell(_) => BlockKind::Paragraph,
             Node::Heading(heading) => BlockKind::Heading(heading.depth),
-            Node::Code(_) | Node::Math(_) | Node::Html(_) => BlockKind::Code,
+            Node::Html(html) => {
+                // An HTML wrapper can enclose Markdown separated by blank lines.
+                protected.visit(&html.value);
+                BlockKind::Code
+            }
+            Node::Code(_) | Node::Math(_) => BlockKind::Code,
             _ => {
                 push_children(&mut node, &mut stack);
                 continue;
@@ -77,7 +83,7 @@ pub(super) fn markdown(text: &str) -> Result<Markup, DocumentError> {
         };
         let mut inline = Vec::new();
         push_children(&mut node, &mut inline);
-        let spans = inline_spans(text, &range, inline);
+        let spans = inline_spans(text, &range, inline, &mut protected);
         if spans.is_empty() {
             kind = BlockKind::Code;
         }
@@ -95,11 +101,100 @@ pub(super) fn markdown(text: &str) -> Result<Markup, DocumentError> {
     Ok(result)
 }
 
-fn inline_spans(text: &str, block: &Range<usize>, mut stack: Vec<Node>) -> Vec<Range<usize>> {
-    static RAW: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^<(/?)(?:code|kbd|samp|pre|script|style|math)\b").unwrap()
-    });
-    let mut protected = 0usize;
+/// Track the outer excluded element and its same-name descendants. Other
+/// elements cannot end the exclusion, regardless of how they are nested.
+#[derive(Default)]
+struct HtmlProtection {
+    name: String,
+    depth: usize,
+    raw_text: Option<String>,
+}
+
+impl HtmlProtection {
+    fn active(&self) -> bool {
+        self.depth > 0 || self.raw_text.is_some()
+    }
+
+    fn visit(&mut self, html: &str) {
+        const VOID: &[&str] = &[
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+            "source", "track", "wbr",
+        ];
+        // mdast supplies one tag per inline node, but several in an HTML
+        // block. Skip comments and keep quoted '>' characters inside tags.
+        static TAGS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>|",
+                r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)",
+                r#"((?:[^<>"']|"[^"]*"|'[^']*')*)>"#,
+            ))
+            .unwrap()
+        });
+        for tag in TAGS.captures_iter(html) {
+            let Some(name) = tag.get(2) else { continue };
+            let name = name.as_str().to_ascii_lowercase();
+            let attrs = tag[3].trim();
+            if attrs.ends_with('/') || VOID.contains(&name.as_str()) {
+                continue;
+            }
+            let closing = &tag[1] == "/";
+            // A literal "</span>" inside JavaScript or CSS cannot close an
+            // enclosing hidden span.
+            if let Some(raw) = self.raw_text.as_deref() {
+                if closing && raw == name {
+                    self.raw_text = None;
+                }
+                continue;
+            }
+            if !closing && matches!(name.as_str(), "script" | "style") {
+                self.raw_text = Some(name);
+                continue;
+            }
+            if self.depth > 0 {
+                if name == self.name {
+                    if closing {
+                        self.depth -= 1;
+                    } else {
+                        self.depth += 1;
+                    }
+                }
+            } else if !closing
+                && (matches!(name.as_str(), "code" | "kbd" | "samp" | "pre" | "math")
+                    || excludes_translation(attrs))
+            {
+                self.name = name;
+                self.depth = 1;
+            }
+        }
+    }
+}
+
+fn excludes_translation(attrs: &str) -> bool {
+    if attrs.is_empty() {
+        return false;
+    }
+    // Let the HTML parser handle quoting, case and character references.
+    // A neutral element also works for tags requiring a specific parent.
+    let fragment = scraper::Html::parse_fragment(&format!("<span {attrs}>"));
+    let Some(element) = fragment.root_element().child_elements().next() else {
+        return false;
+    };
+    let element = element.value();
+    element.attr("hidden").is_some()
+        || element
+            .attr("translate")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"))
+        || element
+            .classes()
+            .any(|class| class.eq_ignore_ascii_case("notranslate"))
+}
+
+fn inline_spans(
+    text: &str,
+    block: &Range<usize>,
+    mut stack: Vec<Node>,
+    protected: &mut HtmlProtection,
+) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     while let Some(mut node) = stack.pop() {
         let Some(range) = source_range(&node) else {
@@ -109,23 +204,13 @@ fn inline_spans(text: &str, block: &Range<usize>, mut stack: Vec<Node>) -> Vec<R
             continue;
         };
         match &node {
-            Node::Html(_) => {
-                if let Some(tag) = RAW.captures(raw)
-                    && !raw.ends_with("/>")
-                {
-                    if &tag[1] == "/" {
-                        protected = protected.saturating_sub(1);
-                    } else {
-                        protected += 1;
-                    }
-                }
-            }
+            Node::Html(html) => protected.visit(&html.value),
             // Auto-links and shortcut/collapsed references use the visible
             // text as their address or reference key.
             Node::Link(_) if !raw.starts_with('[') => {}
             Node::LinkReference(link) if link.reference_kind != ReferenceKind::Full => {}
             Node::Text(_)
-                if protected == 0 && range.start >= block.start && range.end <= block.end =>
+                if !protected.active() && range.start >= block.start && range.end <= block.end =>
             {
                 let mut offset = range.start;
                 for line in super::text_lines(raw) {

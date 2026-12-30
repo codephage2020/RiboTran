@@ -1,0 +1,83 @@
+{
+  "image": "tests/ocr/dark-terminal.png",
+  "lines": [
+    "console     /     local preview",
+    "$ cd ~/Projects/atlas-web",
+    "$ npm run preview -- --port 4173",
+    "> atlas-web@2.8.0 preview",
+    "> node tools/preview.mjs",
+    "12:08:41 INFO  读取配置 config/local.json",
+    "12:08:42 INFO  Listening on http://127.0.0.1:4173/",
+    "12:08:44 GET   /index.html                    200   18 ms",
+    "12:08:44 GET   /assets/logo_dark.svg          200    6 ms",
+    "12:08:45 GET   /assets/styles.css             304    1 ms",
+    "12:08:47 WARN  missing label: account.email_address",
+    "12:08:48 INFO  默认语言为 zh-CN，当前文档为 en-US",
+    "12:08:50 POST  /api/preview?draft=true        422   54 ms",
+    "ValidationError: expected a non-empty string at title",
+    "    at parseEntry (src/validate.ts:84:12)",
+    "    at renderCard (src/card.ts:216:19)",
+    "    at async buildPreview (src/app.ts:372:8)",
+    "12:09:02 INFO  Retrying with cached metadata",
+    "12:09:03 POST  /api/preview?draft=false       200   29 ms",
+    "12:09:06 INFO  文件已写入 build/output/index.html",
+    "12:09:07 INFO  total=148 passed=146 skipped=2 failed=0",
+    "12:09:08 INFO  Bundle size: 348.75 KiB (gzip: 92.14 KiB)",
+    "12:09:10 INFO  完成预览。按 Ctrl+C 退出。"
+  ],
+  "anchors": [
+    "local preview",
+    "Projects/atlas-web",
+    "npm run preview",
+    "atlas-web@2.8.0",
+    "tools/preview.mjs",
+    "读取配置",
+    "Listening on",
+    "12:08:44 GET   /index.html",
+    "assets/logo_dark.svg",
+    "assets/styles.css",
+    "missing label",
+    "默认语言",
+    "draft=true",
+    "ValidationError",
+    "parseEntry",
+    "renderCard",
+    "buildPreview",
+    "Retrying",
+    "draft=false",
+    "文件已写入",
+    "total=148",
+    "Bundle size",
+    "完成预览"
+  ],
+  "critical": [
+    "--port 4173",
+    "config/local.json",
+    "127.0.0.1:4173",
+    "account.email_address",
+    "zh-CN",
+    "en-US",
+    "draft=true",
+    "src/validate.ts:84:12",
+    "src/card.ts:216:19",
+    "src/app.ts:372:8",
+    "draft=false",
+    "build/output/index.html",
+    "total=148 passed=146 skipped=2 failed=0",
+    "348.75 KiB",
+    "92.14 KiB",
+    "Ctrl+C"
+  ],
+  "limits": {
+    "darwin": {
+      "maxCer": 0.03,
+      "minOrder": 0.95,
+      "minCritical": 1
+    },
+    "win32": {
+      "maxCer": 0.03,
+      "minOrder": 0.95,
+      "minCritical": 1
+    }
+  }
+}

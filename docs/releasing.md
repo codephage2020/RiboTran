@@ -24,6 +24,8 @@ node --test scripts/test-stage-release.cjs
 
 记录候选提交、系统版本、模型、语言对和包的 SHA-256。完成[工作消息回归](development.md#工作消息回归)，逐项复核漏句、反义、数字、时间、分工和承诺。自动检查、人工判读和真机操作分别记录。
 
+两台机器都要运行[整页 OCR 验收](../tests/ocr/README.md)，安装中文和英文识别组件并准备 Node.js 22 或 24。核对每页的错误率、阅读顺序、关键字段和表格列。确认汇总中全部样本均为 `PASS`，`measured` 和 `failed` 均为零。macOS 还需用默认桌面模式核对双栏全文送译，检查 HTTP 和 MCP 返回的整张发票。
+
 #### 复验候选包
 
 在[本地打包](development.md#本地打包)所用的仓库根目录执行，保留同批次的包和 `.sha256` 文件。Mac 的 `RIBOTRAN_BUILD_DIR` 指向生成该 DMG 的 `RiboTran.app` 所在目录。[验证脚本](../scripts/release.py)只读挂载镜像，逐项比对应用文件和执行权限，检查架构、签名、安装链接和扩展 ZIP，结束后卸载。

@@ -1,0 +1,139 @@
+//! A surrounding sentence can make Vision read a path or identifier as
+//! ordinary prose. Recheck only the token's own glyphs.
+use super::{Line, Pass, layout, read_lines};
+use objc2_core_foundation::CGRect;
+use objc2_vision::{VNImageRequestHandler, VNRecognizedText};
+use std::sync::atomic::AtomicBool;
+
+fn suffix(text: &str) -> Option<&str> {
+    if let Some((_, path)) = text.rsplit_once(' ')
+        && path.is_ascii()
+        && (4..=96).contains(&path.len())
+        && path.strip_prefix('/').is_some_and(|s| s.contains('/'))
+    {
+        return Some(path);
+    }
+    let (prefix, tail) = text.rsplit_once(|c: char| !c.is_ascii())?;
+    let word = tail.trim();
+    (prefix.chars().any(layout::han)
+        && (4..=96).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && word.contains(['/', '-'])
+        && word.bytes().filter(u8::is_ascii_alphabetic).count() >= 3)
+        .then_some(tail)
+}
+
+pub(super) fn area(candidate: &VNRecognizedText, text: &str) -> Option<CGRect> {
+    let tail = suffix(text)?;
+    let start = text.encode_utf16().count() - tail.len();
+    layout::char_box(candidate, start, tail.len())
+}
+
+fn compatible(old: &str, new: &str, confirmed: bool) -> bool {
+    if old.len() != new.len() || !new.is_ascii() {
+        return false;
+    }
+    if old.eq_ignore_ascii_case(new) && (!old.starts_with('/') || confirmed) {
+        return true;
+    }
+    // Require the English pass and the isolated crop to agree. Restrict
+    // ambiguous characters to a version prefix or the initial letter of
+    // an alphabetic filename. Preserve mixed identifiers and digit runs.
+    if !confirmed || !old.contains('/') {
+        return false;
+    }
+    let Some(i) = old.bytes().zip(new.bytes()).position(|(a, b)| a != b) else {
+        return false;
+    };
+    if old[i + 1..] != new[i + 1..] {
+        return false;
+    }
+    if old[..i].ends_with("/v") && new[i..].starts_with("1/") {
+        return matches!(old.as_bytes()[i], b'l' | b'I' | b'i');
+    }
+    old[..i].ends_with('/')
+        && old.as_bytes()[i] == b'1'
+        && new[i..].starts_with('l')
+        && new[i..].split_once('.').is_some_and(|(name, ext)| {
+            name.len() >= 4
+                && !ext.is_empty()
+                && name
+                    .bytes()
+                    .chain(ext.bytes())
+                    .all(|b| b.is_ascii_alphabetic())
+        })
+}
+
+pub(super) fn check(
+    handler: &VNImageRequestHandler,
+    line: &mut Line,
+    area: CGRect,
+    english: &[Line],
+    cancel: &AtomicBool,
+) {
+    let Some(old) = suffix(&line.text).map(str::trim) else {
+        return;
+    };
+    if let Ok(crop) = read_lines(handler, Pass::Row(area), None, cancel)
+        && let [candidate] = crop.as_slice()
+        && candidate.confidence >= 0.9
+    {
+        let new = candidate.text.trim();
+        let confirmed = english.iter().any(|other| {
+            other.bounds == line.bounds && other.text.split_whitespace().last() == Some(new)
+        });
+        if compatible(old, new, confirmed)
+            && let Some(start) = line.text.rfind(old)
+        {
+            line.text.replace_range(start..start + old.len(), new);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_excludes_the_chinese_context_and_uses_utf16_offsets() {
+        assert_eq!(suffix("归档🗂 在 bin/main.rs"), Some(" bin/main.rs"));
+        assert_eq!(suffix("默认：zh-hant"), Some("zh-hant"));
+        for s in [
+            "a/b.lua",
+            "编号：192-201",
+            "日期 2026-12-31",
+            "路径 foo/bar + code",
+        ] {
+            assert_eq!(suffix(s), None);
+        }
+    }
+
+    #[test]
+    fn a_path_correction_needs_two_readings_and_preserves_numbers() {
+        assert!(compatible("pt-br", "pt-BR", false));
+        assert_eq!(suffix("Read /api/fi/file"), Some("/api/fi/file"));
+        assert!(!compatible("/api/fi/file", "/api/f1/file", false));
+        assert!(compatible("/vi/images", "/v1/images", true));
+        assert!(!compatible("/api/1/file", "/api/I/file", true));
+        assert!(!compatible("log/1ist.csv", "log/list.csv", false));
+        assert!(compatible("log/1ist.csv", "log/list.csv", true));
+        for (old, new) in [
+            ("/api/fi/file", "/api/f1/file"),
+            ("log/a1b.csv", "log/alb.csv"),
+            ("/v1/images", "/vl/images"),
+            ("/v1alpha/foo", "/vlalpha/foo"),
+            ("log/1a2b.rs", "log/la2b.rs"),
+            ("log/21.csv", "log/2l.csv"),
+            ("build-1", "build-I"),
+            ("log/v1.0", "log/vl.0"),
+            ("msg/1ocal", "msg/local"),
+            ("1a/11b.rs", "1a/1lb.rs"),
+            ("id/a.rs", "id/b.rs"),
+            ("pt-br", "pt_BR"),
+        ] {
+            assert!(!compatible(old, new, true));
+        }
+    }
+}

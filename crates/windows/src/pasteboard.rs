@@ -319,13 +319,18 @@ impl PasteboardSnapshot {
         {
             return false;
         }
-        let mut restored = true;
-        for item in &self.items {
-            // Continue transferring independent formats after a failure.
-            restored &= item.transfer(&lock);
-        }
-        restored
+        restore_formats(&self.items, |item| item.transfer(&lock))
     }
+}
+
+fn restore_formats<T>(items: &[T], mut transfer: impl FnMut(&T) -> bool) -> bool {
+    let mut restored = true;
+    for item in items {
+        // Only a failed SetClipboardData leaves us the handle to retry under
+        // this lock. Continue with independent formats even if both calls fail.
+        restored &= transfer(item) || transfer(item);
+    }
+    restored
 }
 
 pub fn change_count() -> isize {
@@ -602,6 +607,19 @@ mod tests {
         let snapshot = PasteboardSnapshot::default();
         assert!(!snapshot.is_complete());
         assert!(!snapshot.restore_matching(None));
+    }
+
+    #[test]
+    fn restore_retries_only_the_failed_format_once() {
+        for succeeds_on_retry in [true, false] {
+            let mut attempts = [0; 3];
+            let restored = restore_formats(&[0usize, 1, 2], |&format| {
+                attempts[format] += 1;
+                format != 1 || (succeeds_on_retry && attempts[format] == 2)
+            });
+            assert_eq!(attempts, [1, 2, 1]);
+            assert_eq!(restored, succeeds_on_retry);
+        }
     }
 
     #[test]

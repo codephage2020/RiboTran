@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ribotran-ocr-layout = { path = "../ocr-layout" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

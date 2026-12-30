@@ -1,10 +1,14 @@
 //! On-device text recognition with Vision. Images never leave the Mac.
 
+mod cells;
+mod labels;
 mod layout;
+mod scroll;
+mod terms;
 use image::GrayImage;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -43,22 +47,44 @@ fn check_active(cancel: &AtomicBool) -> Result<(), OcrError> {
 }
 
 pub fn recognize_bytes_with_cancel(bytes: &[u8], cancel: &AtomicBool) -> Result<String, OcrError> {
-    check_active(cancel)?;
+    // Bound peak memory by admitting one page before decoding any of its
+    // pixels. A queued request can be stopped even during model warm-up.
+    let mut ready = acquire(&VISION_READY, cancel)?;
     objc2::rc::autoreleasepool(|_| {
         let pixels = layout::load_pixels(bytes);
+        check_active(cancel)?;
         // Give Vision vertical context for small glyphs in a wide banner.
         let padded = pixels.as_ref().and_then(layout::pad_banner);
         let (data, hints) = match &padded {
             Some((canvas, png)) => (png.as_slice(), Some(canvas)),
             None => (bytes, pixels.as_ref()),
         };
-        let handler = VNImageRequestHandler::initWithData_options(
-            VNImageRequestHandler::alloc(),
-            &NSData::with_bytes(data),
-            &NSDictionary::new(),
-        );
-        recognize(handler, hints, cancel)
+        let lines = match hints {
+            Some(img) if scroll::needed(img.width(), img.height()) => scroll::read(img, cancel)?,
+            _ => recognize(data, hints, cancel)?,
+        };
+        *ready = true;
+        check_active(cancel)?;
+        let text = layout::render(lines, hints);
+        check_active(cancel)?;
+        Ok(text)
     })
+}
+
+fn acquire<'a>(
+    lock: &'a Mutex<bool>,
+    cancel: &AtomicBool,
+) -> Result<MutexGuard<'a, bool>, OcrError> {
+    loop {
+        check_active(cancel)?;
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+        }
+    }
 }
 
 // Keep model compilation serial. A real request that wins the race also
@@ -90,41 +116,55 @@ pub fn warm_up() {
 }
 
 fn recognize(
-    handler: Retained<VNImageRequestHandler>,
+    data: &[u8],
     pixels: Option<&GrayImage>,
     cancel: &AtomicBool,
-) -> Result<String, OcrError> {
-    let mut ready = VISION_READY.lock().unwrap_or_else(|e| e.into_inner());
+) -> Result<Vec<Line>, OcrError> {
+    let handler = VNImageRequestHandler::initWithData_options(
+        VNImageRequestHandler::alloc(),
+        &NSData::with_bytes(data),
+        &NSDictionary::new(),
+    );
     let mut lines = read_lines(&handler, Pass::Auto, pixels, cancel)?;
-    *ready = true;
-    // Automatic language detection may read a bilingual acronym-heavy label
-    // entirely as Latin. Confirm it only on pages with Chinese text.
-    if lines.iter().any(|l| l.text.chars().any(layout::han))
-        && lines.iter().any(Line::mostly_caps)
+    // An English heading on a Chinese page can absorb adjacent Chinese
+    // characters as Latin noise. Require two unchanged words as evidence.
+    let table = cells::likely_table(&lines);
+    let bilingual = lines.iter().any(|l| l.text.chars().any(layout::han))
+        && lines.iter().any(Line::check_language);
+    if (table || bilingual)
         && let Ok(zh) = read_lines(&handler, Pass::Chinese, pixels, cancel)
     {
-        for line in lines.iter_mut().filter(|l| l.mostly_caps()) {
-            if let Some(other) = zh.iter().find(|r| r.bounds == line.bounds)
-                && other.text.chars().filter(|&c| layout::han(c)).count() >= 2
-                && other
-                    .text
-                    .split_ascii_whitespace()
-                    .filter(|s| {
-                        s.len() >= 2
-                            && s.is_ascii()
-                            && line.text.split_ascii_whitespace().any(|t| t == *s)
-                    })
-                    .count()
-                    >= 2
-            {
-                line.text.clone_from(&other.text);
+        if bilingual {
+            for line in lines.iter_mut().filter(|l| l.check_language()) {
+                if let Some(other) = zh.iter().find(|r| r.bounds == line.bounds)
+                    && !values(&other.text)
+                    && other.text.chars().filter(|&c| layout::han(c)).count() >= 2
+                    && same_words(&line.text, &other.text)
+                {
+                    line.text.clone_from(&other.text);
+                }
             }
         }
+        if table {
+            cells::recheck_codes(&mut lines, &zh, pixels, |bounds| {
+                let mut read = read_lines(&handler, Pass::Code(bounds), None, cancel).ok()?;
+                (read.len() == 1).then(|| read.remove(0))
+            });
+            cells::recover(&mut lines, zh);
+        }
     }
-    if lines.iter().any(Line::needs_retry)
+    if lines.iter().any(|l| l.needs_retry() || l.term.is_some())
         && let Ok(retry) = read_lines(&handler, Pass::English, pixels, cancel)
     {
         refine_english(&mut lines, &retry);
+        for line in lines.iter_mut().filter(|l| l.term.is_some()).take(2) {
+            if let Some(area) = line.term {
+                terms::check(&handler, line, area, &retry, cancel);
+            }
+        }
+    }
+    if let Some(img) = pixels {
+        labels::refine(&mut lines, img, cancel);
     }
     // A few pixels of margin can change Latin letters inside mixed-script
     // identifiers. Isolate the uncertain row, with bounded work on long pages.
@@ -141,16 +181,12 @@ fn recognize(
         }
     }
     check_active(cancel)?;
-    layout::arrange(&mut lines, pixels);
-    Ok(lines
-        .into_iter()
-        .map(|line| line.text)
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(lines)
 }
 
 struct Line {
     bounds: CGRect,
+    term: Option<CGRect>,
     text: String,
     confidence: f32,
 }
@@ -200,33 +236,51 @@ impl Line {
         }
     }
 
-    fn mostly_caps(&self) -> bool {
+    fn check_language(&self) -> bool {
         let caps = self.text.bytes().filter(u8::is_ascii_uppercase).count();
-        caps >= 5
-            && caps > self.text.bytes().filter(u8::is_ascii_lowercase).count()
-            && self.is_english_candidate()
+        self.is_english_candidate()
+            && !values(&self.text)
+            && ((caps >= 5 && caps > self.text.bytes().filter(u8::is_ascii_lowercase).count())
+                || self.text.contains(" / "))
     }
 
     fn needs_retry(&self) -> bool {
-        self.confidence < 0.7 && self.is_english_candidate()
+        self.confidence < 0.7 && self.is_english_candidate() && !values(&self.text)
     }
+}
+
+// Replacing an entire line can silently lose a minus sign, decimal separator,
+// unit or identifier even when all digit sequences match.
+fn values(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_numeric() || matches!(c, '$' | '€' | '£' | '¥' | '%' | '₹' | '₩'))
+}
+
+fn same_words(original: &str, alternate: &str) -> bool {
+    fn words(s: &str) -> impl Iterator<Item = &str> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| s.len() >= 2)
+    }
+    let mut source = words(original);
+    let mut shared = 0;
+    for token in words(alternate) {
+        if source.any(|s| s == token) {
+            shared += 1;
+        }
+    }
+    shared >= 2
 }
 
 // English-first Vision can omit Chinese observations or read them as Latin.
 // Match the detector's original rectangles, never the two lists' row numbers.
 fn refine_english(lines: &mut [Line], retry: &[Line]) {
-    fn numbers(text: &str) -> impl Iterator<Item = &str> {
-        text.split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-    }
-
     for line in lines.iter_mut().filter(|line| line.needs_retry()) {
         let mut matches = retry.iter().filter(|r| r.bounds == line.bounds);
         if let Some(better) = matches.next()
             && matches.next().is_none()
             && better.confidence > line.confidence
             && better.is_english_candidate()
-            && numbers(&better.text).eq(numbers(&line.text))
+            && !values(&better.text)
         {
             line.text.clone_from(&better.text);
             line.confidence = better.confidence;
@@ -237,7 +291,9 @@ fn refine_english(lines: &mut [Line], retry: &[Line]) {
 enum Pass {
     Auto,
     AutoCpu,
+    Labels,
     Row(CGRect),
+    Code(CGRect),
     Chinese,
     English,
 }
@@ -259,7 +315,7 @@ fn read_lines(
     check_active(cancel)?;
     let request = VNRecognizeTextRequest::new();
     request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-    request.setUsesLanguageCorrection(true);
+    request.setUsesLanguageCorrection(!matches!(pass, Pass::Labels));
     let simplified = NSString::from_str("zh-Hans");
     let english = NSString::from_str("en-US");
     let languages = if matches!(pass, Pass::English) {
@@ -269,9 +325,11 @@ fn read_lines(
     };
     request.setRecognitionLanguages(&languages);
     // Let Vision choose the language per observation in the primary pass.
-    request
-        .setAutomaticallyDetectsLanguage(matches!(pass, Pass::Auto | Pass::AutoCpu | Pass::Row(_)));
-    if let Pass::Row(mut b) = pass {
+    request.setAutomaticallyDetectsLanguage(matches!(
+        pass,
+        Pass::Auto | Pass::AutoCpu | Pass::Labels | Pass::Row(_) | Pass::Code(_)
+    ));
+    if let Pass::Row(mut b) | Pass::Code(mut b) = pass {
         // Vision returns row coordinates relative to the full input. Add a
         // small margin, clamped to Vision's normalized image rectangle.
         let left = (b.origin.x - b.size.width * 0.02).max(0.);
@@ -309,14 +367,33 @@ fn read_lines(
     let mut lines = Vec::new();
     for observation in results.iter() {
         check_active(cancel)?;
-        let candidates = observation.topCandidates(1);
+        let code = matches!(pass, Pass::Code(_));
+        let candidates = observation.topCandidates(if code { 2 } else { 1 });
         let Some(candidate) = candidates.iter().next() else {
             continue;
         };
-        let text = candidate.string().to_string();
+        let mut text = candidate.string().to_string();
+        // The table check verifies the printed stroke and adjacent codes
+        // before using an equally likely letter in a cropped identifier.
+        if code
+            && let Some(rest) = text.strip_prefix('1')
+            && let Some(alt) = candidates.iter().nth(1)
+            && alt.confidence() == candidate.confidence()
+            && alt.string().to_string().strip_prefix('I') == Some(rest)
+        {
+            text = alt.string().to_string();
+        }
         if !text.trim().is_empty() {
+            let term = if matches!(pass, Pass::Auto | Pass::AutoCpu)
+                && (candidate.confidence() < 0.7 || text.contains(" /"))
+            {
+                terms::area(&candidate, &text)
+            } else {
+                None
+            };
             let text = layout::spacing(&candidate, &text, pixels);
             lines.push(Line {
+                term,
                 bounds: unsafe { observation.boundingBox() },
                 text,
                 confidence: candidate.confidence(),
@@ -340,6 +417,29 @@ mod tests {
     }
 
     #[test]
+    fn waiting_ocr_can_stop_while_another_page_is_still_running() {
+        let lock = Mutex::new(false);
+        let held = lock.lock().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let stopped =
+                    acquire(&lock, &cancel).is_err_and(|e| e.to_string().contains("已停止"));
+                tx.send(stopped).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(30))
+                    .is_err()
+            );
+            cancel.store(true, Ordering::Release);
+            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+            assert_eq!(result, Ok(true));
+        });
+    }
+
+    #[test]
     fn cold_vision_reader_can_fall_back_only_once() {
         let domain = "TextRecognition.CRImageReaderError";
         assert!(Pass::Auto.retry_on_cpu(domain, 1));
@@ -357,6 +457,7 @@ mod tests {
 
     fn line(x: f64, y: f64, text: &str, confidence: f32) -> Line {
         Line {
+            term: None,
             bounds: CGRect::new(CGPoint::new(x, y), CGSize::new(0.4, 0.08)),
             text: text.into(),
             confidence,
@@ -388,6 +489,23 @@ mod tests {
                 "本机 OCR"
             ]
         );
+    }
+
+    #[test]
+    fn whole_line_retries_cannot_change_prices_quantities_or_units() {
+        for (original, other) in [
+            ("USD -1,234.50", "USD 1,234.50"),
+            ("EUR 12.30", "EUR 12,30"),
+            ("TOTAL DUE USD 123.45", "TOTAL DUE USD 128.45"),
+            ("Dose 2 mg", "Dose 2 g"),
+            ("Gate B12", "Gate 12"),
+            ("Net cost", "Net cost $"),
+        ] {
+            let mut lines = [line(0., 0., original, 0.3)];
+            assert!(!lines[0].check_language());
+            refine_english(&mut lines, &[line(0., 0., other, 1.)]);
+            assert_eq!(lines[0].text, original);
+        }
     }
 
     #[test]

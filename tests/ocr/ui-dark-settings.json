@@ -1,0 +1,67 @@
+{
+  "image": "pages/dark-settings.png",
+  "lines": [
+    "翻译",
+    "我的语言 简体中文 外语 English",
+    "引擎 截图",
+    "大模型",
+    "翻译、解读与改写",
+    "离线英汉词典",
+    "离线英汉词典",
+    "并行翻译",
+    "添加服务",
+    "选择模型",
+    "本机 AI",
+    "在此 Mac 上处理",
+    "DeepSeek",
+    "Flash",
+    "OpenAI",
+    "GPT-6 Luna",
+    "Claude",
+    "Haiku 5.5"
+  ],
+  "anchors": [
+    "我的语言",
+    "简体中文",
+    "外语",
+    "English",
+    "引擎",
+    "截图",
+    "大模型",
+    "解读与改写",
+    "并行翻译",
+    "添加服务",
+    "选择模型",
+    "本机 AI",
+    "在此 Mac 上处理",
+    "DeepSeek",
+    "Flash",
+    "OpenAI",
+    "GPT-6 Luna",
+    "Claude",
+    "Haiku 5.5"
+  ],
+  "critical": [
+    "简体中文",
+    "English",
+    "本机 AI",
+    "DeepSeek",
+    "Flash",
+    "OpenAI",
+    "GPT-6 Luna",
+    "Claude",
+    "Haiku 5.5"
+  ],
+  "limits": {
+    "darwin": {
+      "maxCer": 0.12,
+      "minOrder": 0.94,
+      "minCritical": 1
+    },
+    "win32": {
+      "maxCer": 0.12,
+      "minOrder": 0.94,
+      "minCritical": 1
+    }
+  }
+}

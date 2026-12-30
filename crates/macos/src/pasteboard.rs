@@ -77,12 +77,18 @@ impl PasteboardSnapshot {
     /// managers do not record the user's original selection a second time.
     pub fn restore(&self) {
         let pasteboard = NSPasteboard::generalPasteboard();
-        self.restore_matching(&pasteboard, None);
+        let _ = self.restore_matching(&pasteboard, None);
     }
 
-    fn restore_matching(&self, pasteboard: &NSPasteboard, expected: Option<isize>) -> bool {
+    /// Return our clearContents sequence even if writing the original items fails.
+    /// None means we never cleared the board.
+    fn restore_matching(
+        &self,
+        pasteboard: &NSPasteboard,
+        expected: Option<isize>,
+    ) -> Option<(isize, bool)> {
         if !self.captured {
-            return false;
+            return None;
         }
         objc2::rc::autoreleasepool(|_| {
             let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
@@ -92,7 +98,7 @@ impl PasteboardSnapshot {
                     let name = NSString::from_str(kind);
                     let data = NSData::with_bytes(bytes);
                     if !item.setData_forType(&data, &name) {
-                        return false;
+                        return None;
                     }
                 }
                 let transient = NSString::from_str(TRANSIENT_TYPE);
@@ -106,11 +112,12 @@ impl PasteboardSnapshot {
             // Reconstructing large items can take time. Check ownership immediately
             // before the destructive operation, after preparing all representations.
             if expected.is_some_and(|count| pasteboard.changeCount() != count) {
-                return false;
+                return None;
             }
             let owned = pasteboard.clearContents();
-            objects.is_empty()
-                || (pasteboard.changeCount() == owned && pasteboard.writeObjects(&array))
+            let restored = pasteboard.changeCount() == owned
+                && (objects.is_empty() || pasteboard.writeObjects(&array));
+            Some((owned, restored))
         })
     }
 }
@@ -217,12 +224,119 @@ pub fn copy_selection() -> Option<String> {
 /// `expected_change_count`. Used after an automatic replacement is confirmed.
 pub fn restore_if_unchanged(snapshot: &PasteboardSnapshot, expected_change_count: isize) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
-    snapshot.restore_matching(&pasteboard, Some(expected_change_count))
+    snapshot
+        .restore_matching(&pasteboard, Some(expected_change_count))
+        .is_some_and(|(_, restored)| restored)
+}
+
+/// Restore a reviewed paste. The caller can retry a failed write only while
+/// the clipboard still belongs to this operation.
+pub fn restore_staged(snapshot: &PasteboardSnapshot, expected: &mut isize) -> bool {
+    let Ok(mut staged) = STAGED_PASTE.try_lock() else {
+        return false;
+    };
+    let pasteboard = NSPasteboard::generalPasteboard();
+    restore_staged_with(
+        &mut staged,
+        expected,
+        |count| snapshot.restore_matching(&pasteboard, Some(count)),
+        || pasteboard.changeCount(),
+    )
+}
+
+fn restore_staged_with(
+    staged: &mut Option<isize>,
+    expected: &mut isize,
+    restore: impl FnOnce(isize) -> Option<(isize, bool)>,
+    current: impl FnOnce() -> isize,
+) -> bool {
+    if *staged != Some(*expected) {
+        return false;
+    }
+    let owned = match restore(*expected) {
+        Some((_, true)) => {
+            *staged = None;
+            return true;
+        }
+        Some((owned, false)) => owned,
+        None => *expected,
+    };
+    // Only clearContents can issue a new retry sequence. A later changeCount
+    // can veto that sequence but must never become the next write target.
+    if current() == owned {
+        *staged = Some(owned);
+        *expected = owned;
+    } else {
+        *staged = None;
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_restore_retries_only_our_own_clear_sequence() {
+        let mut staged = Some(9);
+        let mut expected = 9;
+        // Preparing the snapshot failed before clearContents.
+        assert!(!restore_staged_with(
+            &mut staged,
+            &mut expected,
+            |_| None,
+            || 9,
+        ));
+        assert_eq!((staged, expected), (Some(9), 9));
+        assert!(!restore_staged_with(
+            &mut staged,
+            &mut expected,
+            |count| {
+                assert_eq!(count, 9);
+                Some((10, false))
+            },
+            || 10,
+        ));
+        assert_eq!((staged, expected), (Some(10), 10));
+        assert!(restore_staged_with(
+            &mut staged,
+            &mut expected,
+            |count| {
+                assert_eq!(count, 10);
+                Some((11, true))
+            },
+            || panic!("restored"),
+        ));
+        assert_eq!((staged, expected), (None, 10));
+    }
+
+    #[test]
+    fn a_user_copy_before_or_after_clear_never_becomes_a_retry_target() {
+        for result in [None, Some((10, false))] {
+            let mut staged = Some(9);
+            let mut expected = 9;
+            assert!(!restore_staged_with(
+                &mut staged,
+                &mut expected,
+                |_| result,
+                || 11,
+            ));
+            assert_eq!((staged, expected), (None, 9));
+        }
+    }
+
+    #[test]
+    fn a_stale_timer_leaves_a_newer_staged_paste_intact() {
+        let mut staged = Some(10);
+        let mut expected = 9;
+        assert!(!restore_staged_with(
+            &mut staged,
+            &mut expected,
+            |_| panic!("stale restore"),
+            || panic!("wrong owner"),
+        ));
+        assert_eq!((staged, expected), (Some(10), 9));
+    }
 
     #[test]
     fn synthetic_copy_waits_for_the_staged_paste_to_change_owner() {

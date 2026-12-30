@@ -7,6 +7,7 @@ license.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 thiserror.workspace = true
+ribotran-ocr-layout = { path = "../ocr-layout" }
 arboard = "3.7"
 png = "0.18"
 image = { workspace = true, features = ["jpeg"] }

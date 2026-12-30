@@ -12,7 +12,8 @@ harness = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
 thiserror.workspace = true
-image.workspace = true
+ribotran-ocr-layout = { path = "../ocr-layout" }
+image = { workspace = true, features = ["jpeg"] }
 arboard = "3.7"
 libc = "0.2"
 raw-window-handle = "0.6"
@@ -97,6 +98,7 @@ objc2-vision = { version = "0.3", default-features = false, features = [
 ] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
+    "libc",
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",

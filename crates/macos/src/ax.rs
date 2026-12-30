@@ -404,8 +404,8 @@ fn readable_subrole(value: Result<CFRetained<CFType>, AXError>) -> bool {
 pub enum Replacement {
     /// The host accepted the write. Verify the buffer separately.
     Written,
-    /// The host explicitly lacks direct write support. Paste may be tried.
-    Unsupported,
+    /// No write has been attempted. Use the guarded paste path once.
+    NeedsPaste,
     /// The write may have arrived. Never submit a second write.
     Uncertain,
     /// Focus, permissions or target validity changed. Stop here.
@@ -426,7 +426,7 @@ fn write_selection(
         return Replacement::Unavailable;
     }
     if !direct {
-        return Replacement::Unsupported;
+        return Replacement::NeedsPaste;
     }
     match write() {
         AXError::Success => Replacement::Written,
@@ -455,10 +455,74 @@ fn selected_range(value: &AXValue, text: &str) -> Option<(isize, isize)> {
     Some((range.location, range.length))
 }
 
+fn field_range(field: &AXUIElement, text: &str) -> Option<(isize, isize)> {
+    let value = copy_attribute(field, AX_SELECTED_TEXT_RANGE).ok()?;
+    selected_range(value.downcast_ref::<AXValue>()?, text)
+}
+
+fn settable(element: &AXUIElement, name: &'static str) -> Result<bool, AXError> {
+    let mut writable = 0;
+    // SAFETY: The local flag lives through the synchronous capability query.
+    let status = unsafe {
+        element.is_attribute_settable(
+            &CFString::from_static_str(name),
+            NonNull::from(&mut writable),
+        )
+    };
+    if status == AXError::Success {
+        Ok(writable != 0)
+    } else {
+        Err(status)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldKind {
+    Native,
+    WebForm,
+}
+
+fn web_form(role: &str, enabled: bool, writable: Result<bool, AXError>) -> Option<FieldKind> {
+    (matches!(role, AX_TEXT_FIELD | AX_TEXT_AREA) && enabled && writable == Ok(true))
+        .then_some(FieldKind::WebForm)
+}
+
+/// WebKit can report a successful AXSelectedText write while leaving the DOM
+/// unchanged. Identify actual form controls before attempting any write.
+fn field_kind(field: &AXUIElement) -> Option<FieldKind> {
+    let role = string_attribute(field, AX_ROLE)?;
+    if role == "AXWebArea" {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let mut parent = copy_attribute(field, AX_PARENT).ok()?;
+    // Deep, cyclic or unresponsive trees leave the draft available for copying.
+    for _ in 0..24 {
+        if started.elapsed() > std::time::Duration::from_millis(100) {
+            return None;
+        }
+        let node = parent.downcast_ref::<AXUIElement>()?;
+        unsafe { node.set_messaging_timeout(0.05) };
+        match string_attribute(node, AX_ROLE)?.as_str() {
+            "AXWindow" | "AXApplication" => return Some(FieldKind::Native),
+            "AXWebArea" => {
+                return web_form(
+                    &role,
+                    attribute_is_true(field, "AXEnabled"),
+                    settable(field, AX_VALUE),
+                );
+            }
+            _ => parent = copy_attribute(node, AX_PARENT).ok()?,
+        }
+    }
+    None
+}
+
 /// A write is tied to the original field and UTF-16 range. Keep the raw text
 /// so boundary whitespace survives a round trip through the writing model.
 pub struct SelectionTarget {
     field: CFRetained<CFType>,
+    kind: FieldKind,
     range: (isize, isize),
     pub text: String,
     pid: i32,
@@ -476,14 +540,28 @@ impl SelectionTarget {
             return None;
         }
         let text = string_attribute(focused, AX_SELECTED_TEXT)?;
-        let value = copy_attribute(focused, AX_SELECTED_TEXT_RANGE).ok()?;
-        let range = selected_range(value.downcast_ref::<AXValue>()?, &text)?;
-        Some(Self {
+        let range = field_range(focused, &text)?;
+        let target = Self {
+            kind: field_kind(focused)?,
             field,
             range,
             text,
             pid,
-        })
+        };
+        if target.kind == FieldKind::WebForm {
+            target.byte_offset(&target.field_text()?)?;
+        }
+        // Walking a browser's ancestors and reading its value can cross
+        // several process boundaries. Recheck even for identical phrases.
+        let focused = target.field.downcast_ref::<AXUIElement>()?;
+        if !can_read_text(focused)
+            || string_attribute(focused, AX_SELECTED_TEXT)? != target.text
+            || field_range(focused, &target.text)? != target.range
+            || copy_attribute(&application, AX_FOCUSED_UI_ELEMENT).ok()? != target.field
+        {
+            return None;
+        }
+        Some(target)
     }
 
     pub fn is_current(&self) -> bool {
@@ -492,6 +570,7 @@ impl SelectionTarget {
 
     fn same_selection(&self, now: &Self) -> bool {
         now.pid == self.pid
+            && now.kind == self.kind
             && now.field == self.field
             && now.range == self.range
             && now.text == self.text
@@ -512,16 +591,11 @@ impl SelectionTarget {
         let Some(focused) = self.field.downcast_ref::<AXUIElement>() else {
             return Replacement::Unavailable;
         };
-        let attribute = CFString::from_static_str(AX_SELECTED_TEXT);
-        let mut writable = 0;
-        // SAFETY: the local flag lives through the synchronous capability query.
-        let status =
-            unsafe { focused.is_attribute_settable(&attribute, NonNull::from(&mut writable)) };
-        let support = if status == AXError::Success {
-            Ok(writable != 0)
-        } else {
-            Err(status)
+        let support = match self.kind {
+            FieldKind::WebForm => Ok(false),
+            FieldKind::Native => settable(focused, AX_SELECTED_TEXT),
         };
+        let attribute = CFString::from_static_str(AX_SELECTED_TEXT);
         let value = CFString::from_str(text);
         write_selection(
             support,
@@ -911,6 +985,7 @@ mod tests {
             // Opaque CF objects model stable element identities without
             // targeting a running application or reading any system state.
             field: CFString::from_str(name).into(),
+            kind: FieldKind::Native,
             text: text.to_string(),
             range: (start, text.encode_utf16().count() as isize),
             pid,
@@ -921,6 +996,10 @@ mod tests {
         assert_eq!(old.byte_offset("会🚆go GO"), None);
         assert_eq!(old.byte_offset("会🚆go"), None);
         for changed in [
+            SelectionTarget {
+                kind: FieldKind::WebForm,
+                ..target("memo", 1, 6, "go")
+            },
             target("memo", 1, 3, "go"),
             target("memo", 2, 6, "go"),
             target("memo", 1, 6, "GO"),
@@ -968,7 +1047,20 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicitly_unsupported_write_can_use_paste() {
+    fn web_paste_requires_an_enabled_writable_form_control() {
+        for role in [AX_TEXT_FIELD, AX_TEXT_AREA] {
+            assert_eq!(web_form(role, true, Ok(true)), Some(FieldKind::WebForm));
+            assert_eq!(web_form(role, false, Ok(true)), None);
+            assert_eq!(web_form(role, true, Ok(false)), None);
+            assert_eq!(web_form(role, true, Err(AXError::CannotComplete)), None);
+        }
+        for role in ["AXWebArea", AX_STATIC_TEXT, AX_SECURE_TEXT_FIELD, AX_LINK] {
+            assert_eq!(web_form(role, true, Ok(true)), None);
+        }
+    }
+
+    #[test]
+    fn paste_can_only_be_chosen_before_attempting_a_write() {
         for support in [
             Ok(false),
             Err(AXError::AttributeUnsupported),
@@ -976,7 +1068,7 @@ mod tests {
         ] {
             assert_eq!(
                 write_selection(support, || true, || panic!("direct write unsupported")),
-                Replacement::Unsupported
+                Replacement::NeedsPaste
             );
             assert_eq!(
                 write_selection(support, || false, || panic!("stale")),

@@ -1,5 +1,6 @@
 """Exercise the packaged macOS app with a temporary home and a loopback translator."""
 
+import argparse
 import base64
 import io
 import json
@@ -15,10 +16,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 BUILD = (Path(__file__).resolve().parents[1] / os.environ.get("RIBOTRAN_BUILD_DIR", "build")).resolve()
+SAMPLES = Path(__file__).resolve().parents[1] / "tests/ocr"
 APP = BUILD / "RiboTran.app/Contents/MacOS/ribotran"
+# The test servers are always loopback, including on machines with an HTTP proxy.
+urlopen = build_opener(ProxyHandler({})).open
 TOOLS = {"ribotran_" + name for name in (
     "services", "translate", "translate_batch", "ocr", "ocr_translate", "tts",
     "detect", "lookup", "compare", "action", "explain", "rewrite", "reply",
@@ -78,7 +82,17 @@ def check_audio(data):
         assert any(audio.readframes(audio.getnframes()))
 
 
-def check_mcp(env, image, fixture):
+def check_invoice(text, cli_text):
+    # Check cells in context. Having every price somewhere on the page
+    # cannot detect a shifted column or a price attached to a different item.
+    expected = json.loads((SAMPLES / "invoice-table.json").read_text())["lines"]
+    rows = [line.split("\t") for line in text.splitlines() if "\t" in line]
+    assert len(rows) == 15 and all(len(row) == 5 for row in rows), rows
+    assert rows == [line.split("\t") for line in expected if "\t" in line], rows
+    assert text == cli_text, "Invoice differs from the checked CLI output"
+
+
+def check_mcp(env, image, fixture, cli_invoice):
     # A client can start its own server before the desktop listener exists.
     def rpc(allow_remote, *requests, modern=False, collection=False):
         client = {"name": "desktop-test", "version": "1"}
@@ -131,6 +145,13 @@ def check_mcp(env, image, fixture):
     values = batch["structuredContent"]["texts"]
     assert "苹果" in values[0] and values[0] == values[2] and values[1] == ""
     assert "你好" in ocr["structuredContent"]["text"]
+    invoice = base64.b64encode((SAMPLES / "invoice-table.png").read_bytes()).decode()
+    start = len(fixture.seen)
+    page, forbidden = rpc(
+        False, ("ocr", {"image_base64": invoice, "service": "system"}),
+        ("ocr_translate", {"image_base64": invoice, "translate_service": "google", "to": "zh"}))
+    check_invoice(page["structuredContent"]["text"], cli_invoice)
+    assert forbidden["isError"] and len(fixture.seen) == start
     audio = wav["content"][0]
     assert audio["type"] == "audio" and audio["mimeType"] == "audio/wav"
     check_audio(base64.b64decode(audio["data"], validate=True))
@@ -574,7 +595,7 @@ def check_lookup_load(proc, post, fixture, count):
           f"end {memory[-1]:.1f}. No translator or model calls.")
 
 
-def exercise(home, fixture):
+def exercise(home, fixture, background=False):
     config = home / "Library/Application Support/RiboTran/config.json"
     config.parent.mkdir(parents=True)
     with socket.socket() as sock:
@@ -620,11 +641,28 @@ def exercise(home, fixture):
     env = {k: v for k, v in os.environ.items() if not k.startswith("RIBOTRAN_")}
     # Rust reads HOME for the config. Vision needs the system's own Core Foundation home.
     env.pop("CFFIXED_USER_HOME", None)
-    env.update(HOME=str(home), RIBOTRAN_OPEN_DOCUMENT=str(doc))
+    env.update(HOME=str(home))
     image = check_cli(home, env, port)
+    reports = home / "ocr-results"
+    subprocess.run(
+        ["node", Path(__file__).with_name("ocr-benchmark.cjs"), "--app", APP, "--output", reports],
+        check=True,
+    )
+    summary = json.loads((reports / "summary.json").read_text())
+    expected = sorted(file.stem for file in SAMPLES.glob("*.json"))
+    if (summary["platform"] != "darwin" or summary["failed"] or summary["measured"]
+            or len(expected) < 16 or [r["id"] for r in summary["results"]] != expected
+            or any(r["status"] != "PASS" for r in summary["results"])):
+        raise RuntimeError("Incomplete macOS OCR acceptance results")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as fh:
+            fh.write(f"macOS system OCR passed all {len(expected)} pages, including table cells.\n\n")
     encoded = base64.b64encode(image.read_bytes()).decode()
-    check_mcp(env, encoded, fixture)
-    env.update(RIBOTRAN_CAPTURE_TEST="1", RIBOTRAN_CAPTURE_FILE=str(image))
+    cli_invoice = (reports / "invoice-table.actual.txt").read_text()
+    check_mcp(env, encoded, fixture, cli_invoice)
+    if not background:
+        env.update(RIBOTRAN_OPEN_DOCUMENT=str(doc), RIBOTRAN_CAPTURE_TEST="1",
+                   RIBOTRAN_CAPTURE_FILE=str(SAMPLES / "journal-columns.png"))
     base = f"http://127.0.0.1:{port}/"
 
     def post(route, body, origin=None):
@@ -683,6 +721,12 @@ def exercise(home, fixture):
         assert "你好" in post("ocr_recognize", {**request, "local_only": True})["data"]
         assert post("ocr_translate", {**request, "to": "zh"})["data"].startswith("译文 ")
         assert post("ocr_translate", {**request, "local_only": True})["code"] == 400
+        page = {"image_base64": base64.b64encode((SAMPLES / "invoice-table.png").read_bytes()).decode(),
+                "service": "system", "translate_service": "google", "to": "zh"}
+        translated = post("ocr_translate", page)["data"]
+        assert translated.startswith("译文 ")
+        check_invoice(translated[len("译文 "):], cli_invoice)
+        assert translated[len("译文 "):] in fixture.seen
         assert post("ocr_recognize", {"image_base64": "bad!"})["code"] == 400
         assert post("ocr_recognize", {"path": str(image)})["code"] == 400
         body = json.dumps({"text": "Hello world.", "lang": "en", "local_only": True}).encode()
@@ -767,10 +811,14 @@ def exercise(home, fixture):
                 time.sleep(0.1)
             raise AssertionError((fragment, fixture.seen))
 
-        wait_for_text("Meeting notes")
-        wait_for_text("你好")
-        assert post("input_translate", {"text": "Panel sample"})["data"] == "ok"
-        wait_for_text("Panel sample")
+        if not background:
+            wait_for_text("Meeting notes")
+            wait_for_text("City Transport Review")
+            page = next(text for text in fixture.seen if "City Transport Review" in text)
+            assert page == (reports / "journal-columns.actual.txt").read_text().strip(), len(page)
+            assert page.index("184 journeys") < page.index("What the trial") < page.index("Page 18")
+            assert post("input_translate", {"text": "Panel sample"})["data"] == "ok"
+            wait_for_text("Panel sample")
         assert not any("keep this code" in text for text in fixture.seen)
         assert doc.read_text() == original
         assert proc.poll() is None
@@ -778,7 +826,7 @@ def exercise(home, fixture):
         if count > 0:
             check_lookup_load(proc, post, fixture, count)
         check_saved_defaults(save, env, post, fixture)
-        print("Desktop smoke tests passed")
+        print("Background checks passed (window tests skipped)" if background else "Desktop smoke tests passed")
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -790,6 +838,10 @@ def exercise(home, fixture):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--background", action="store_true",
+                        help="skip opening the document, capture and translation windows on a busy desktop")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Translator) as server:
         server.seen = []
         server.answers = {}
@@ -798,6 +850,6 @@ if __name__ == "__main__":
         server.chats = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            exercise(Path(directory), server)
+            exercise(Path(directory), server, args.background)
         finally:
             server.shutdown()

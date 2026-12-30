@@ -1242,6 +1242,81 @@ mod tests {
     }
 
     #[test]
+    fn markdown_excludes_hidden_and_untranslatable_html_from_requests_and_edits() {
+        let input = concat!(
+            "Start <SPAN title='1 > 0' TrAnSlAtE = \"NO\">private **bold** ",
+            "<span>nested</span><i>nested italic</i> tail</span> finish.\r\n\r\n",
+            "Read <abbr CLASS='label notranslate tag'>raw <kbd>key</kbd></abbr> now.\r\n\r\n",
+            "Show <mark hidden>secret\r\n[link](guide) and notes</MARK> here.\r\n\r\n",
+            "Open <b translate=no>term <i>inside</i> end</b> first.\r\n\r\n",
+            "Next <span hidden=\"until-found\"><script>let tag = '</span>';</script>never</span> please.",
+        );
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        let pairs = [
+            ("Start", "开头"),
+            ("finish.", "结尾。"),
+            ("Read", "阅读"),
+            ("now.", "现在。"),
+            ("Show", "显示"),
+            ("here.", "这里。"),
+            ("Open", "打开"),
+            ("first.", "优先。"),
+            ("Next", "下一个"),
+            ("please.", "请。"),
+        ];
+        let results = translate(&doc, &pairs);
+        let expected = pairs
+            .iter()
+            .fold(input.to_owned(), |text, (from, to)| text.replace(from, to));
+        assert_eq!(
+            doc.render_translations(&results).unwrap(),
+            expected.as_bytes()
+        );
+    }
+
+    #[test]
+    fn markdown_html_exclusions_respect_real_attributes_and_empty_tags() {
+        let input = concat!(
+            "Before <span title='hidden translate=no' data-hidden>visible</span> ",
+            "<b data-translate='no' class=\"notranslated\">also visible</b> ",
+            "<span translate=yes>translate me</span> ",
+            "<br hidden>after break <img translate=no src='a.png'>after image ",
+            "<span hidden />after empty <!-- <b hidden> -->after comment.\n\n",
+            "Keep <code>raw <i>inner</i> end</code> moving.",
+        );
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        let texts: Vec<_> = doc.translation_segments().map(|(_, text)| text).collect();
+        assert_eq!(
+            texts,
+            [
+                "Before",
+                "visible",
+                "also visible",
+                "translate me",
+                "after break",
+                "after image",
+                "after empty",
+                "after comment.",
+                "Keep",
+                "moving."
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_html_exclusions_span_lines_and_markdown_blocks() {
+        let input = concat!(
+            "Begin <span\n title='notice'\n translate='n&#111;'>private\ncontinuation</span> end.\n\n",
+            "<div hidden>\n\n## Internal heading\n\n",
+            "<div>inner</div>\n\n- secret text\n\n</div>\n\n",
+            "Public section.\n",
+        );
+        let doc = Document::from_bytes(Format::Markdown, input.as_bytes().to_vec()).unwrap();
+        let texts: Vec<_> = doc.translation_segments().map(|(_, text)| text).collect();
+        assert_eq!(texts, ["Begin", "end.", "Public section."]);
+    }
+
+    #[test]
     fn markdown_keeps_link_targets_verbatim_code_references_and_table_syntax() {
         let input = concat!(
             "# [Read **carefully**](https://example.org/a_(b)?x=1&y=2 \"Title\") ###\r\n\r\n",

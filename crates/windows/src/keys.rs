@@ -46,8 +46,8 @@ pub fn send_command_c() -> bool {
     send_command_key(KEY_C)
 }
 
-pub fn send_command_v() -> bool {
-    send_command_key(KEY_V)
+pub fn send_command_v(pid: i32) -> bool {
+    pid > 0 && crate::app::frontmost_pid() == Some(pid) && send_command_key(KEY_V)
 }
 
 /// Windows never enters a process-wide secure input state.

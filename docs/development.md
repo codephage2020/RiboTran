@@ -30,7 +30,7 @@ open build/RiboTran.app
 - **隔离测试** `RIBOTRAN_CODESIGN_IDENTITY` 优先于自动选择。临时签名随二进制变化，可能触发钥匙串、辅助功能和屏幕录制的重新授权。CI 预览、正式发布和日常开发各用独立目录。首次构建缺少开发证书时，脚本会提示临时签名的影响。公开分发需要 [Developer ID 签名及公证](releasing.md#一次性签名准备)。
 - **升级兼容性** 保持包标识、钥匙串服务名和账户名稳定。读取旧版服务凭据时，仅在分类型的账户缺失时查询旧名称。读取被拒绝时保留原条目和配置。模型密钥、服务字段、开放服务访问令牌分别记录读取结果。
 
-在子 Shell 中执行以下命令，可单独验证临时签名包和桌面接口。
+安装 Node.js 22 或 24 后，在子 Shell 中执行以下命令，可单独验证临时签名包和桌面接口。
 
 ```sh
 (
@@ -40,6 +40,8 @@ open build/RiboTran.app
   python3 scripts/test-desktop.py
 )
 ```
+
+默认测试会打开文档、截图和翻译窗口，验证双栏文章送译顺序。使用 `python3 scripts/test-desktop.py --background` 可跳过这些窗口操作，保留整页 OCR、MCP 和 HTTP 检查。完整桌面验收使用默认模式。
 
 ### Windows
 
@@ -52,12 +54,17 @@ cargo build --locked -p ribotran
 
 上面的路径使用 Cargo 默认输出目录。下载便携包后，在解压目录中运行 `.\ribotran.exe`。测试系统 OCR 时，请安装相应语言的 OCR 组件。
 
+## 整页 OCR 验收
+
+两端通过 Node.js 调用打包程序的本机 OCR。运行 `node --test scripts/test-ocr.cjs` 可单独验证评分规则。[样本说明](../tests/ocr/README.md)列出了测试命令、参考文本来源、阅读顺序和表格要求。Windows 便携包测试优先使用自托管运行器附带的 Node.js，也可以使用 PATH 中的 `node.exe`。
+
 ## 代码结构
 
 | 目录 | 主要职责 |
 | --- | --- |
 | [crates/app](../crates/app) | GPUI 浮窗、设置、文档、菜单与快捷键，开放服务和命令行 |
 | [crates/core](../crates/core) | 配置与密钥、翻译服务、模型协议、流式响应、文件格式、离线词典和 Rapid OCR |
+| [crates/ocr-layout](../crates/ocr-layout) | 按文字框恢复多栏阅读顺序、表格行列和日志行，供 Vision、Windows OCR 和 Rapid OCR 共用 |
 | [crates/macos](../crates/macos) | 辅助功能、剪贴板、按键、窗口、区域截图、Vision OCR 和朗读 |
 | [crates/windows](../crates/windows) | UI Automation、剪贴板、SendInput、GDI 截图、Windows OCR、分享卡和朗读 |
 | [crates/grid-compat](../crates/grid-compat) | 临时适配 Taffy 的 grid 0.18 接口，转发到上游 grid 1.0.1 或更高的 1.x 版本 |
@@ -66,7 +73,9 @@ cargo build --locked -p ribotran
 | [pages](../pages) | GitHub Pages 模板、脚本、样式、实机截图，以及与内置试用台共用的请求代码 |
 | [scripts](../scripts) · [工作流](../.github/workflows) | 测试、打包、运行器维护、发版与网站部署 |
 
-[原处润色](../crates/app/src/state/improvement.rs)捕获原窗口、焦点控件、文本、范围和设置版本，生成后打开[对照页](../crates/app/src/panel/review.rs)。用户确认替换时再校验一次。校验失败保留原文，可手动复制草稿。macOS 优先通过辅助功能直接回填选区。Windows 通过剪贴板和模拟粘贴写回，剪贴板内容仍符合预期时再恢复。Windows 面板需要前台焦点才能输入。材质、动效和平台适配见[设计规范](design.md)。
+[原处润色](../crates/app/src/state/improvement.rs)捕获原窗口、焦点控件、文本、范围和设置版本，生成后打开[对照页](../crates/app/src/panel/review.rs)。用户确认替换时再校验一次。校验失败保留原文，可手动复制草稿。
+
+macOS 原生控件优先通过辅助功能直接写入。对于可编辑的网页输入框，应用先核对整框内容与 UTF-16 选区，再向原应用进程发送粘贴。每次确认只选一种写入方式，写入结果不明确时请检查原文。Windows 粘贴前会复核前台进程。两端临时使用剪贴板时都会先保存原内容，恢复时优先保留用户的新复制。Windows 面板需要前台焦点才能输入。材质、动效和平台适配见[设计规范](design.md)。
 
 GPUI 当前依赖的 Taffy 固定使用旧版 grid 接口。[兼容包](../crates/grid-compat/src/lib.rs)只重新导出上游的 `Grid` 类型。[托管检查](../.github/workflows/verify.yml)会检查锁文件中来自注册表的实现版本。升级 GPUI 或 Taffy 时，复核 [grid 安全公告](https://github.com/advisories/GHSA-38c5-483c-4qqp)，在上游依赖支持修复版后移除适配和对应补丁。
 

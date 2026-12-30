@@ -60,8 +60,8 @@ function Stop-TestProcess([Diagnostics.Process]$Process) {
                 & "$env:SystemRoot\System32\taskkill.exe" /PID $Process.Id /T /F | Out-Null
                 if (!$Process.HasExited) { $Process.Kill() }
             }
-            if (!$Process.WaitForExit(5000)) { throw 'Could not stop the test process.' }
         }
+        if (!$Process.WaitForExit(5000)) { throw 'Could not stop the test process.' }
     } finally {
         $Process.Dispose()
     }
@@ -504,6 +504,30 @@ public static class RiboTranPanelProbe {
     }
 }
 
+function Remove-TestDirectory([IO.DirectoryInfo]$Directory, [guid]$Id) {
+    $path = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetTempPath(), $Id.ToString()))
+    if ($Id -eq [guid]::Empty -or $Directory.FullName -ine $path) {
+        throw 'Refusing to remove an unexpected test directory.'
+    }
+    # Windows can briefly retain the executable after the process handle closes.
+    for ($attempt = 0; $attempt -le 20; $attempt++) {
+        try {
+            try { $attributes = [IO.File]::GetAttributes($path) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw 'Refusing to remove a redirected test directory.'
+            }
+            # Directory.Delete does not traverse child junctions or symbolic links.
+            [IO.Directory]::Delete($path, $true)
+            if (![IO.Directory]::Exists($path)) { return }
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            # Retry only filesystem failures, rechecking the root each time.
+        }
+        if ($attempt -lt 20) { Start-Sleep -Milliseconds 500 }
+    }
+    throw 'Could not remove the temporary Windows test directory after 10 seconds of retries.'
+}
+
 function Test-PortableApp([string]$Path) {
     $root = Split-Path -Parent $PSScriptRoot
     $file = Get-Item -LiteralPath $Path -ErrorAction Stop
@@ -531,7 +555,9 @@ function Test-PortableApp([string]$Path) {
     } finally {
         $archive.Dispose()
     }
-    $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))
+    $id = [guid]::NewGuid()
+    $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) $id)
+    $passed = $false
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($file.FullName, $dir.FullName)
         foreach ($name in 'LICENSE','NOTICE','README.md') {
@@ -551,9 +577,36 @@ function Test-PortableApp([string]$Path) {
         }
         $profileDir = Join-Path $dir.FullName 'test profile'
         Test-PortableCli $exe $profileDir $version
+        # The self-hosted runner supplies Node 24 outside PATH. Local checks can use node.exe on PATH.
+        $node = Join-Path $env:LOCALAPPDATA 'RiboTran-CI\runner\externals\node24\bin\node.exe'
+        if (!(Test-Path -LiteralPath $node -PathType Leaf)) {
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop).Source
+        }
+        $reports = Join-Path $dir.FullName 'ocr results'
+        & $node (Join-Path $PSScriptRoot 'ocr-benchmark.cjs') --app $exe --diagnostics --output $reports
+        $ocrExit = $LASTEXITCODE
         Test-FloatingPanel $exe $profileDir
+        if ($ocrExit -ne 0) { throw "Windows OCR benchmark failed with exit code $ocrExit." }
+        $summary = Get-Content -LiteralPath (Join-Path $reports 'summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $expected = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests\ocr') -File -Filter '*.json' |
+            Select-Object -ExpandProperty BaseName | Sort-Object)
+        $ids = @($summary.results | ForEach-Object { $_.id } | Sort-Object)
+        if ($summary.platform -cne 'win32' -or $summary.failed -ne 0 -or $summary.measured -ne 0 -or
+            $expected.Count -lt 16 -or ($ids -join ',') -cne ($expected -join ',') -or
+            @($summary.results | Where-Object { $_.status -cne 'PASS' }).Count) {
+            throw 'Incomplete Windows OCR acceptance results.'
+        }
+        if ($env:GITHUB_STEP_SUMMARY) {
+            [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY,
+                "Windows system OCR passed all $($ids.Count) pages, including table cells.`n`n")
+        }
+        $passed = $true
     } finally {
-        Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        try { Remove-TestDirectory $dir $id }
+        catch {
+            if ($passed) { throw }
+            Write-Warning 'Temporary directory cleanup also failed. Preserving the original test failure.' -WarningAction Continue
+        }
     }
 }
 
