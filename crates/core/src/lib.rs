@@ -6,6 +6,7 @@ pub mod collection;
 pub mod config;
 pub mod document;
 pub mod glossary;
+pub mod history;
 pub mod json;
 pub mod keychain;
 pub mod language;

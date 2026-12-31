@@ -424,9 +424,13 @@ pub(super) fn document(
     for (i, text) in places.into_iter().zip(output) {
         translated.push(&document, i, text);
     }
-    let data = document
-        .render_translations(&translated)
-        .map_err(|e| e.to_string())?;
+    let bilingual = args["bilingual"].as_bool().unwrap_or(false);
+    let data = if bilingual {
+        document.render_bilingual(&translated)
+    } else {
+        document.render_translations(&translated)
+    }
+    .map_err(|e| e.to_string())?;
     if data.len() > 11 * 1024 * 1024 {
         return Err("导出文档超过 11 MB，请分段翻译。".into());
     }

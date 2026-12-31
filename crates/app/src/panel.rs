@@ -3,6 +3,7 @@
 mod assistant;
 mod controls;
 mod copy;
+mod history;
 mod layout;
 mod options;
 mod output;
@@ -84,6 +85,7 @@ actions!(
         Explain,
         PreviousDraft,
         NextDraft,
+        ToggleHistory,
     ]
 );
 
@@ -152,6 +154,9 @@ pub struct PanelView {
     source_folded: bool,
     show_options: bool,
     custom_instruction: bool,
+    show_history: bool,
+    history_pinned_only: bool,
+    history_search: Entity<TextArea>,
     /// Keeps the light/dark observer alive so the panel repaints when the system appearance
     /// changes while it is on screen.
     appearance_subscription: Option<Subscription>,
@@ -167,8 +172,10 @@ impl PanelView {
         cx.observe(&instruction, |_, _, cx| cx.notify()).detach();
 
         let foreign_input = cx.new(|cx| TextArea::new("English", px(24.), cx));
+        let history_search = cx.new(|cx| TextArea::new("搜索原文、译文或服务名", px(28.), cx));
         cx.observe(&editor, |_, _, cx| cx.notify()).detach();
         cx.observe(&foreign_input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&history_search, |_, _, cx| cx.notify()).detach();
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         Self {
             #[cfg(target_os = "macos")]
@@ -195,6 +202,9 @@ impl PanelView {
             source_folded: false,
             show_options: false,
             custom_instruction: false,
+            show_history: false,
+            history_pinned_only: false,
+            history_search,
             appearance_subscription: None,
         }
     }
@@ -221,6 +231,7 @@ impl PanelView {
         self.custom_instruction = false;
         self.show_tools = false;
         self.foreign_editing = false;
+        self.show_history = false;
     }
 
     pub fn has_overrides(&self) -> bool {
@@ -312,8 +323,32 @@ impl PanelView {
         true
     }
 
+    fn enable_google_and_try(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.read(cx).settings.local_only {
+            return;
+        }
+        let saved = self.model.update(cx, |state, cx| {
+            let mut next = state.settings.clone();
+            next.set_translation_default("google");
+            let ok = state.store.save_change(&state.settings, &next).is_ok();
+            if ok {
+                state.settings = next;
+                state.set_toast("已启用 Google 翻译（待译文字发往 Google）".into(), cx);
+                cx.notify();
+            }
+            ok
+        });
+        if saved {
+            self.try_sample(false, window, cx);
+        }
+    }
+
     fn hide_panel(&mut self, _: &HidePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.foreign_editing {
+        if self.show_history {
+            self.show_history = false;
+            window.focus(&self.focus_handle);
+            cx.notify();
+        } else if self.foreign_editing {
             self.cancel_foreign(cx);
             window.focus(&self.focus_handle);
         } else if self.show_options {
@@ -469,6 +504,9 @@ impl Render for PanelView {
             .update(cx, |field, cx| field.set_placeholder(hint, cx));
         if self.model.read(cx).panel_mode == PanelMode::Bar {
             return self.render_bar(window, cx).into_any_element();
+        }
+        if self.show_history {
+            return self.render_history_panel(window, cx);
         }
         if self.model.read(cx).credentials == CredentialAccess::Pending {
             let theme = theme(window.appearance());
@@ -727,6 +765,11 @@ impl PanelView {
             )
         };
 
+        #[cfg(target_os = "macos")]
+        let native_glass = crate::native_window::translucent_windows();
+        #[cfg(not(target_os = "macos"))]
+        let native_glass = false;
+
         let editor_focus = self.editor.read(cx).focus_handle(cx).is_focused(window);
         let panel = div()
             .key_context("Panel")
@@ -741,11 +784,20 @@ impl PanelView {
             .font_family(theme.ui_font.clone())
             .text_color(theme.text_primary)
             .rounded(px(PANEL_RADIUS))
-            .border_1()
-            .border_color(theme.surface.alpha(if theme.dark { 0.28 } else { 0.68 }))
+            .when(!native_glass, |el| {
+                el.border_1()
+                    .border_color(theme.surface.alpha(if theme.dark { 0.28 } else { 0.68 }))
+            })
             .overflow_hidden()
             .relative()
-            .child(glass::horizon(&theme, PANEL_RADIUS - 1.))
+            .child(glass::horizon(
+                &theme,
+                if native_glass {
+                    PANEL_RADIUS
+                } else {
+                    PANEL_RADIUS - 1.
+                },
+            ))
             .on_action(cx.listener(Self::hide_panel))
             .on_action(cx.listener(Self::on_submit))
             .on_action(cx.listener(Self::stop_request))
@@ -769,6 +821,9 @@ impl PanelView {
             .on_action(cx.listener(|this, _: &Explain, _, cx| this.toggle_reading(cx)))
             .on_action(cx.listener(|this, _: &PreviousDraft, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &NextDraft, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHistory, window, cx| {
+                this.toggle_history(window, cx);
+            }))
             .when(!reader && !folded, |panel| {
                 panel.child(self.source_pane(&theme, editor_focus, compact, stale, cx))
             })
@@ -876,21 +931,19 @@ impl PanelView {
                                         .child(self.draft_button(1, cx))
                                 })
                                 .when(!folded, |row| {
-                                    row.when_some(
-                                        self.collect_button(copyable, cx),
-                                        |element, button| element.child(button),
-                                    )
-                                    .when_some(
-                                        self.speak_button(copyable, cx),
-                                        |element, button| element.child(button),
-                                    )
-                                    .when(
-                                        show_copy,
-                                        |element| {
+                                    row.child(self.history_button(cx))
+                                        .when_some(
+                                            self.collect_button(copyable, cx),
+                                            |element, button| element.child(button),
+                                        )
+                                        .when_some(
+                                            self.speak_button(copyable, cx),
+                                            |element, button| element.child(button),
+                                        )
+                                        .when(show_copy, |element| {
                                             element
                                                 .child(self.copy_controls(&theme, false, stale, cx))
-                                        },
-                                    )
+                                        })
                                 })
                                 .when(reader, |row| {
                                     row.child(
@@ -943,6 +996,7 @@ impl PanelView {
                         .child(
                             glass::rail(&theme)
                                 .child(self.fold_source_button(true, cx))
+                                .child(self.history_button(cx))
                                 .when_some(self.speak_button(copyable, cx), |row, button| {
                                     row.child(button)
                                 })

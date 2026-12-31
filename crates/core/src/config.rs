@@ -696,6 +696,9 @@ pub struct Settings {
     /// Show the action bar next to a selection in another application.
     #[serde(default = "default_selection_bar")]
     pub selection_bar: bool,
+    /// Save completed translations and lookups locally in `history.json`.
+    #[serde(default = "default_save_history")]
+    pub save_history: bool,
     /// The local HTTP interface used for external calls.
     pub server_enabled: bool,
     /// Opt in separately to local HTTP clients adding words to the chosen collector.
@@ -751,6 +754,9 @@ fn default_tts_service() -> String {
 fn default_selection_bar() -> bool {
     true
 }
+fn default_save_history() -> bool {
+    true
+}
 fn default_server_port() -> u16 {
     60828
 }
@@ -782,6 +788,7 @@ impl Default for Settings {
             glossary: Vec::new(),
             english_spelling: Default::default(),
             selection_bar: default_selection_bar(),
+            save_history: default_save_history(),
             server_enabled: false,
             http_collection: false,
             server_port: default_server_port(),

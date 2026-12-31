@@ -330,10 +330,21 @@ impl AppState {
         let Some(document) = session.document.as_ref() else {
             return;
         };
-        let result = document.save_translations(&session.translations, &path);
+        let bilingual =
+            session.layout != DocumentLayout::Translation && document.supports_bilingual_export();
+        let result = if bilingual {
+            document.save_bilingual(&session.translations, &path)
+        } else {
+            document.save_translations(&session.translations, &path)
+        };
         session.note = Some(match result {
             Ok(()) => format!(
-                "已保存 · {}",
+                "{} · {}",
+                if bilingual {
+                    "已保存双语"
+                } else {
+                    "已保存"
+                },
                 path.file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("译文")

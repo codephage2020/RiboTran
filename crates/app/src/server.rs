@@ -411,6 +411,7 @@ struct Request {
     body: Vec<u8>,
     peer_loopback: bool,
     console_call: bool,
+    authenticated: bool,
     cors_origin: Option<String>,
 }
 
@@ -737,6 +738,7 @@ fn read_request(
                 body: Vec::new(),
                 peer_loopback,
                 console_call,
+                authenticated: !policy.auth_required,
                 cors_origin,
             });
         }
@@ -764,26 +766,43 @@ fn read_request(
     }
 
     // Enforce bearer/header token authentication when enabled.
-    if policy.auth_required && !public_health && !console_asset && !extension_page {
-        let Some(expected) = policy
+    // Unauthenticated loopback browser extensions may still reach `/page_translate`
+    // ONLY in local-only mode so a third-party extension cannot burn paid cloud quotas.
+    let mut authenticated = !policy.auth_required;
+    if policy.auth_required && !public_health && !console_asset {
+        let valid_token = policy
             .token
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-        else {
-            return Err((
-                503,
-                "开放服务正在等待钥匙串中的访问令牌，请稍后重试".into(),
-                cors_origin,
-            ));
-        };
-        let provided = extract_token(&headers);
-        if provided.is_none_or(|token| !constant_time_eq(token, expected)) {
-            return Err((
-                401,
-                "需要有效的访问令牌，请提供 Authorization: Bearer 或 X-RiboTran-Token".into(),
-                cors_origin,
-            ));
+            .and_then(|expected| {
+                extract_token(&headers).map(|provided| constant_time_eq(provided, expected))
+            });
+        match valid_token {
+            Some(true) => authenticated = true,
+            _ if extension_page => {
+                // Defer to `route()` which restricts unauthenticated extension calls to local_only.
+            }
+            _ => {
+                if policy
+                    .token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .is_none()
+                {
+                    return Err((
+                        503,
+                        "开放服务正在等待钥匙串中的访问令牌，请稍后重试".into(),
+                        cors_origin,
+                    ));
+                }
+                return Err((
+                    401,
+                    "需要有效的访问令牌，请提供 Authorization: Bearer 或 X-RiboTran-Token".into(),
+                    cors_origin,
+                ));
+            }
         }
     }
 
@@ -823,6 +842,7 @@ fn read_request(
         body,
         peer_loopback,
         console_call,
+        authenticated,
         cors_origin,
     })
 }
@@ -1128,6 +1148,18 @@ fn route(request: &Request, policy: &ServerPolicy) -> Result<Output, (u16, Strin
                 .is_some_and(|origin| origin.starts_with("chrome-extension://"));
             if extension && tool == Tool::Batch && args.get("service").is_some() {
                 return Err((403, "网页扩展使用桌面默认翻译服务。".into()));
+            }
+            if policy.auth_required && extension && !request.authenticated {
+                if args.get("local_only").and_then(Value::as_bool) != Some(true) {
+                    return Err((
+                        401,
+                        "已开启访问令牌保护；未携带令牌的网页扩展仅允许勾选「仅本机处理」的请求。"
+                            .into(),
+                    ));
+                }
+                if let Some(fields) = args.as_object_mut() {
+                    fields.insert("local_only".into(), json!(true));
+                }
             }
 
             // Accept the older `image` spelling and normalize it to the
@@ -1669,6 +1701,19 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"));
+
+        // Unauthenticated chrome-extension:// cannot request remote translation when auth_required=true.
+        let mut client = TcpStream::connect(server.local).unwrap();
+        let body = r#"{"texts":["hello"],"local_only":false}"#;
+        write!(
+            client,
+            "POST /v1/page_translate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: chrome-extension://rogue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
     }
 
     #[test]
@@ -1680,6 +1725,7 @@ mod tests {
             body: b"{broken".to_vec(),
             peer_loopback: true,
             console_call: false,
+            authenticated: true,
             cors_origin: None,
         };
         let policy = ServerPolicy::default();
@@ -1863,6 +1909,7 @@ mod tests {
             body: Vec::new(),
             peer_loopback: false,
             console_call: false,
+            authenticated: true,
             cors_origin: None,
         };
         assert_eq!(route(&remote, &ServerPolicy::default()).unwrap_err().0, 403);

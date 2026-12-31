@@ -142,8 +142,10 @@ impl DocumentView {
             if !session.has_output() {
                 return;
             }
+            let bilingual = session.layout != DocumentLayout::Translation
+                && document.supports_bilingual_export();
             (
-                document.suggested_name(&session.target),
+                document.suggested_name_with_mode(&session.target, bilingual),
                 document.format.output_extension(),
                 session.path.clone(),
                 state.document_generation,

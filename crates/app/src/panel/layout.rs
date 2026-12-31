@@ -95,6 +95,9 @@ impl PanelView {
     }
 
     fn desired_height(&self, shaped_height: Option<f32>, cx: &App) -> f32 {
+        if self.show_history {
+            return 460.;
+        }
         if let Some(review) = self.model.read(cx).review.as_ref() {
             return (Self::height_for(
                 review.source(),

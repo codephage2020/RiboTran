@@ -171,6 +171,14 @@ impl Store {
         self.path.with_file_name("check.json")
     }
 
+    pub fn history_path(&self) -> PathBuf {
+        self.path.with_file_name("history.json")
+    }
+
+    pub fn history_store(&self) -> crate::history::HistoryStore {
+        crate::history::HistoryStore::at(self.history_path())
+    }
+
     pub fn load_check_record(&self) -> Option<crate::provider::CheckRecord> {
         let text = fs::read_to_string(self.check_path()).ok()?;
         serde_json::from_str(&text).ok()

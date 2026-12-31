@@ -231,6 +231,7 @@ impl PanelView {
         let source = self.editor.read(cx).text();
         let streaming = state.is_streaming();
         let actions = &settings.actions;
+        let _ = editor_focus;
         glass::pane(theme)
             .mt(px(DRAG_STRIP_HEIGHT))
             .mx(px(FRAME))
@@ -238,16 +239,6 @@ impl PanelView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .when(editor_focus, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(ui::PANE_RADIUS))
-                        .border_1()
-                        .border_color(theme.accent.opacity(0.32)),
-                )
-            })
             .child(
                 div()
                     .flex_shrink_0()

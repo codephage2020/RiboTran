@@ -52,6 +52,19 @@ pub fn install_glass(ns_view: *mut c_void, radius: f64) {
     glass.setCornerRadius(radius);
     glass.setAutoresizingMask(Resize::ViewWidthSizable | Resize::ViewHeightSizable);
     parent.addSubview_positioned_relativeTo(&glass, NSWindowOrderingMode::Below, Some(view));
+    // NSGlassEffectView casts a soft drop shadow around its rounded shape; without
+    // clipping the window's contentView and glass layer to the same continuous squircle,
+    // that shadow bleeds into the four square corners of the borderless panel window.
+    let targets: [&NSView; 2] = [&parent, &glass];
+    for target in targets {
+        target.setWantsLayer(true);
+        if let Some(layer) = target.layer() {
+            layer.setCornerRadius(radius);
+            layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+            layer.setMasksToBounds(true);
+            layer.setShadowOpacity(0.0);
+        }
+    }
 }
 
 pub fn translucent_windows() -> bool {

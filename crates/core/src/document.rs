@@ -358,6 +358,24 @@ impl Document {
         translations: &Translations,
         out: &Path,
     ) -> Result<(), DocumentError> {
+        self.save_with(out, || self.render_translations(translations))
+    }
+
+    /// Save bilingual output (original paired with translation) for text, Markdown,
+    /// subtitles (SRT/VTT), and PDF-to-Markdown exports.
+    pub fn save_bilingual(
+        &self,
+        translations: &Translations,
+        out: &Path,
+    ) -> Result<(), DocumentError> {
+        self.save_with(out, || self.render_bilingual(translations))
+    }
+
+    fn save_with(
+        &self,
+        out: &Path,
+        render: impl FnOnce() -> Result<Vec<u8>, DocumentError>,
+    ) -> Result<(), DocumentError> {
         if out == self.path
             || (out.exists()
                 && self.path.exists()
@@ -367,7 +385,101 @@ impl Document {
         {
             return Err(DocumentError::Io("请选择其他文件名，保留源文件".into()));
         }
-        write_file(out, &self.render_translations(translations)?)
+        write_file(out, &render()?)
+    }
+
+    pub fn supports_bilingual_export(&self) -> bool {
+        matches!(
+            self.format,
+            Format::Text | Format::Markdown | Format::Srt | Format::Vtt | Format::Pdf
+        )
+    }
+
+    /// Render bilingual output keeping original structure, timestamps, and code blocks.
+    /// - SRT/VTT: original line(s) followed by translated line(s) inside each cue.
+    /// - TXT/Markdown/PDF: original paragraph followed by translated paragraph (code verbatim).
+    pub fn render_bilingual(&self, translations: &Translations) -> Result<Vec<u8>, DocumentError> {
+        match (&self.source, self.format) {
+            (Source::Extracted, Format::Pdf) => {
+                let body = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| {
+                        if block.translatable()
+                            && let Some(translated) = translations.get(index)
+                            && translated.trim() != block.text.trim()
+                        {
+                            format!("{}\n\n{}", block.text, translated)
+                        } else {
+                            block.text.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                Ok(format!("{}\n", body.trim_end()).into_bytes())
+            }
+            (
+                Source::Markup {
+                    original,
+                    cues,
+                    utf8_bom,
+                },
+                Format::Text | Format::Markdown | Format::Srt | Format::Vtt,
+            ) => {
+                let eol = if original.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                let sep = match self.format {
+                    Format::Srt | Format::Vtt => eol.to_string(),
+                    Format::Text | Format::Markdown => format!("{eol}{eol}"),
+                    _ => unreachable!(),
+                };
+                let mut body = String::with_capacity(original.len() * 2);
+                if *utf8_bom {
+                    body.push('\u{feff}');
+                }
+                let mut cursor = 0;
+                for (index, cue) in cues.iter().enumerate() {
+                    let Some(value) = translations.get(index) else {
+                        continue;
+                    };
+                    body.push_str(&original[cursor..cue.start]);
+                    let source_slice = &original[cue.clone()];
+                    if value.trim().is_empty() || value.trim() == source_slice.trim() {
+                        body.push_str(source_slice);
+                    } else if self.format == Format::Text {
+                        body.push_str(source_slice);
+                        body.push_str(&sep);
+                        write_paragraph(&mut body, source_slice, value);
+                    } else {
+                        body.push_str(source_slice);
+                        body.push_str(&sep);
+                        body.push_str(value);
+                    }
+                    cursor = cue.end;
+                }
+                body.push_str(&original[cursor..]);
+                if self.format == Format::Text
+                    && self.path.as_os_str().is_empty()
+                    && !body.ends_with(['\n', '\r'])
+                {
+                    body.push('\n');
+                }
+                Ok(body.into_bytes())
+            }
+            (Source::Package { .. }, Format::Docx | Format::Epub) => {
+                Err(DocumentError::Unsupported(
+                    "DOCX 和 EPUB 暂仅支持导出译文；双语导出支持 TXT、Markdown、SRT、VTT 和 PDF。"
+                        .to_string(),
+                ))
+            }
+            _ => Err(DocumentError::Unsupported(
+                "这个格式不能导出双语译文".to_string(),
+            )),
+        }
     }
 
     /// Preserve the same structural markup for a file export and a headless reply.
@@ -463,6 +575,10 @@ impl Document {
     /// The filename the save dialog starts with: the source name, the target language's
     /// code, and the extension this format can actually write.
     pub fn suggested_name(&self, target_language: &str) -> String {
+        self.suggested_name_with_mode(target_language, false)
+    }
+
+    pub fn suggested_name_with_mode(&self, target_language: &str, bilingual: bool) -> String {
         let stem = self
             .path
             .file_stem()
@@ -471,7 +587,12 @@ impl Document {
         let code = crate::language::Lang::from_name(target_language)
             .map(|lang| lang.code())
             .unwrap_or("translated");
-        format!("{stem}.{code}.{}", self.format.output_extension())
+        let ext = self.format.output_extension();
+        if bilingual && self.supports_bilingual_export() {
+            format!("{stem}.{code}.bilingual.{ext}")
+        } else {
+            format!("{stem}.{code}.{ext}")
+        }
     }
 }
 
@@ -1660,7 +1781,40 @@ mod tests {
         assert!(written.contains("00:00:01,000 --> 00:00:02,000"));
         assert!(written.contains("你好"));
         assert!(!written.contains("Hello"));
+
+        let bi_out = dir.join("out.bilingual.srt");
+        let bi_tr = document
+            .whole_blocks(&translations(&document.blocks, "你好"))
+            .unwrap();
+        document.save_bilingual(&bi_tr, &bi_out).unwrap();
+        let bi_written = std::fs::read_to_string(bi_out).unwrap();
+        assert_eq!(
+            bi_written,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n你好\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn markdown_bilingual_export_pairs_prose_and_keeps_code_verbatim() {
+        let md = "# Title\n\nHello world.\n\n```rust\nlet x = 1;\n```\n";
+        let doc = Document::from_bytes(Format::Markdown, md.as_bytes().to_vec()).unwrap();
+        let mut tr = doc.translations();
+        for (i, text) in doc.translation_segments() {
+            let translated = if text == "Title" {
+                "标题"
+            } else {
+                "你好世界。"
+            };
+            tr.push(&doc, i, translated.to_string());
+        }
+        let rendered = String::from_utf8(doc.render_bilingual(&tr).unwrap()).unwrap();
+        assert!(rendered.contains("Title\n\n标题"), "{rendered}");
+        assert!(
+            rendered.contains("Hello world.\n\n你好世界。"),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("let x = 1;").count(), 1, "{rendered}");
     }
 
     #[test]

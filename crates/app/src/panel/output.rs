@@ -83,6 +83,20 @@ impl PanelView {
                                 this.try_sample(offline_sample, window, cx)
                             }),
                         ))
+                        .when(!configured && !settings.local_only, |row| {
+                            row.child(accessible::button(
+                                div()
+                                    .id("quick-enable-google")
+                                    .relative()
+                                    .text_color(theme.accent_text)
+                                    .cursor_pointer()
+                                    .child("一键启用 Google 试译"),
+                                "启用 Google 翻译并试译示例（待译文字发往 Google）",
+                                cx.listener(|this, _, window, cx| {
+                                    this.enable_google_and_try(window, cx)
+                                }),
+                            ))
+                        })
                         .when(!configured, |row| {
                             row.child(accessible::button(
                                 div()
@@ -90,7 +104,7 @@ impl PanelView {
                                     .relative()
                                     .text_color(theme.accent_text)
                                     .cursor_pointer()
-                                    .child("选择引擎"),
+                                    .child("配置模型"),
                                 "选择翻译引擎",
                                 cx.listener(|this, _, _, cx| {
                                     this.model.update(cx, |s, cx| s.open_settings_services(cx))

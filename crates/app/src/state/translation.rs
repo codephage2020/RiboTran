@@ -402,6 +402,7 @@ impl AppState {
                 result.service_label = "个人术语".into();
                 result.dictionary = false;
                 result.processing_label = "本机 · 个人术语".into();
+                self.record_current_history();
                 cx.notify();
                 return;
             }
@@ -542,6 +543,9 @@ impl AppState {
                             && result.id == id
                         {
                             result.receive_answer(answer);
+                            if result.phase == ResultPhase::Completed {
+                                state.record_current_history();
+                            }
                             cx.notify();
                         }
                     })
@@ -567,6 +571,48 @@ impl AppState {
                 == Some(WritingService::Model);
         let engine = crate::writing::for_action(&settings, !self.api_key.is_empty(), &request.mode);
         let Some(engine) = engine.filter(|_| !model_denied) else {
+            // Smart offline dictionary fallback: when no sentence translator is configured yet,
+            // short English words/phrases still resolve immediately via bundled ECDICT.
+            if request.mode == TRANSLATE_ID
+                && !model_denied
+                && let Some(ecdict) = service::definition(
+                    ServiceKind::Translate,
+                    ribotran_core::config::OFFLINE_DICTIONARY,
+                )
+                && let Ok(dict_result) = translate::translate_with_cancel(
+                    ecdict,
+                    &ServiceEntry::new(
+                        ServiceKind::Translate,
+                        ribotran_core::config::OFFLINE_DICTIONARY,
+                    ),
+                    &keychain::ServiceSecrets::new(),
+                    &request.text,
+                    Lang::En,
+                    Lang::ZhCn,
+                    None,
+                    &cancel,
+                )
+                && !dict_result.text.trim().is_empty()
+            {
+                if let Some(result) = &mut self.result {
+                    result.text = dict_result.text;
+                    result.revision += 1;
+                    result.phase = ResultPhase::Completed;
+                    result.service_label = ecdict.name.into();
+                    result.dictionary = true;
+                    result.processing_label = "本机 · 离线英汉词典".into();
+                    #[cfg(target_os = "macos")]
+                    let setup_key = "⌘,";
+                    #[cfg(not(target_os = "macos"))]
+                    let setup_key = "Ctrl+,";
+                    result.replacement_note = Some(format!(
+                        "已用内置离线词典查词 · 按 {setup_key} 可配置整句翻译"
+                    ));
+                }
+                self.record_current_history();
+                cx.notify();
+                return;
+            }
             if let Some(result) = &mut self.result {
                 result.phase = if settings.local_only {
                     ResultPhase::ServiceFailed(
@@ -663,6 +709,9 @@ impl AppState {
                         }
                         let streaming = result.is_streaming();
                         if !streaming {
+                            if result.phase == ResultPhase::Completed {
+                                state.record_current_history();
+                            }
                             state.finish_improvement(cx);
                         }
                         cx.notify();
@@ -675,6 +724,87 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn record_current_history(&self) {
+        if !self.settings.save_history {
+            return;
+        }
+        let Some(result) = &self.result else {
+            return;
+        };
+        if result.phase != ResultPhase::Completed
+            || result.source.trim().is_empty()
+            || result.text.trim().is_empty()
+        {
+            return;
+        }
+        let kind = if result.dictionary {
+            "lookup"
+        } else {
+            result.mode.as_str()
+        };
+        let target = if result.mode == TRANSLATE_ID {
+            let (my, foreign) = self.settings.request_languages();
+            if language::matches_my_language(&result.source, result.source_language, &my) {
+                foreign
+            } else {
+                my
+            }
+        } else {
+            String::new()
+        };
+        let _ = self.store.history_store().record(
+            kind,
+            &result.source,
+            &result.text,
+            &result.service_label,
+            target,
+        );
+    }
+
+    pub fn restore_history_entry(
+        &mut self,
+        entry: &ribotran_core::history::HistoryEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop(cx);
+        self.improvement = None;
+        self.review = None;
+        self.next_result_id += 1;
+        let id = self.next_result_id;
+        let mode = if entry.kind == "lookup" {
+            TRANSLATE_ID.to_string()
+        } else if self.settings.actions.iter().any(|a| a.id == entry.kind) {
+            entry.kind.clone()
+        } else {
+            TRANSLATE_ID.to_string()
+        };
+        self.active_action = mode.clone();
+        self.result = Some(ResultRecord {
+            id,
+            source: entry.source.clone(),
+            source_language: self.source_language(&entry.source),
+            mode: mode.clone(),
+            action_prompt: self.settings.prompt_for(&mode),
+            writing_service: self.settings.writing_service,
+            model_name: self.settings.model.model.clone(),
+            processing_label: if entry.service.is_empty() {
+                "本机历史".into()
+            } else {
+                format!("历史 · {}", entry.service)
+            },
+            service_label: entry.service.clone(),
+            dictionary: entry.kind == "lookup",
+            text: entry.result.clone(),
+            phase: ResultPhase::Completed,
+            revision: 1,
+            replacement_note: None,
+            alternatives: Vec::new(),
+            terms: PanelTerms::default(),
+            translation_context: None,
+        });
+        cx.notify();
     }
 }
 

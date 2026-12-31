@@ -179,6 +179,9 @@ pub enum Command {
         to: Option<String>,
         #[arg(long)]
         service: Option<String>,
+        /// Export source paired with translation (TXT, Markdown, SRT, VTT, PDF).
+        #[arg(long)]
+        bilingual: bool,
         #[arg(long)]
         local_only: bool,
     },
@@ -238,6 +241,35 @@ pub enum Command {
         #[arg(long, default_value = DEFAULT_CARD_PATH)]
         out: PathBuf,
     },
+    /// Search, inspect, pin, or clear local translation and lookup history.
+    History {
+        /// Filter entries by substring in source, result, or service.
+        #[arg(long)]
+        search: Option<String>,
+        /// Filter by kind (translate, lookup, improve, reply, rewrite, explain).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Show only pinned entries.
+        #[arg(long)]
+        pinned: bool,
+        /// Maximum number of entries to return (default 20, 0 for all).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Toggle pin status for one entry ID.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Delete one entry ID.
+        #[arg(long)]
+        delete: Option<String>,
+        /// Clear history entries. Combine with --keep-pinned to preserve pinned items.
+        #[arg(long)]
+        clear: bool,
+        /// Keep pinned entries when using --clear.
+        #[arg(long)]
+        keep_pinned: bool,
+    },
+    /// Run a local self-check of configuration, bundled assets, runtimes, and services.
+    Doctor,
 }
 
 pub fn main_entry() -> ! {
@@ -376,6 +408,7 @@ fn run(cli: Cli) -> i32 {
             out,
             service,
             to,
+            bilingual,
             local_only,
         } => {
             let content = match read_document(&path, &out) {
@@ -395,7 +428,7 @@ fn run(cli: Cli) -> i32 {
                 Tool::Document,
                 json!({
                     "format":format,"encoding":"base64","content":content,"to":to,
-                    "service":service,"local_only":local_only
+                    "service":service,"bilingual":bilingual,"local_only":local_only
                 }),
                 Some(&out),
             )
@@ -452,6 +485,318 @@ fn run(cli: Cli) -> i32 {
             incomplete,
             out,
         } => card(cli.json, &source, &result, incomplete.as_deref(), &out),
+        Command::History {
+            search,
+            kind,
+            pinned,
+            limit,
+            pin,
+            delete,
+            clear,
+            keep_pinned,
+        } => history_command(
+            cli.json,
+            search.as_deref(),
+            kind.as_deref(),
+            pinned,
+            limit,
+            pin.as_deref(),
+            delete.as_deref(),
+            clear,
+            keep_pinned,
+        ),
+        Command::Doctor => doctor_command(cli.json),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn history_command(
+    as_json: bool,
+    search: Option<&str>,
+    kind: Option<&str>,
+    pinned_only: bool,
+    limit: usize,
+    pin: Option<&str>,
+    delete: Option<&str>,
+    clear: bool,
+    keep_pinned: bool,
+) -> i32 {
+    let history = store().history_store();
+    if clear {
+        return match history.clear(keep_pinned) {
+            Ok(removed) if as_json => print_json(
+                &json!({"cleared": removed, "kept_pinned": keep_pinned, "remaining": history.count()}),
+                EXIT_OK,
+            ),
+            Ok(removed) => {
+                println!(
+                    "已清空 {removed} 条本机历史记录（剩余 {} 条）。",
+                    history.count()
+                );
+                EXIT_OK
+            }
+            Err(error) if as_json => print_json(&json!({"error": error.to_string()}), EXIT_IO),
+            Err(error) => {
+                eprintln!("清空历史失败：{error}");
+                EXIT_IO
+            }
+        };
+    }
+    if let Some(id) = pin {
+        return match history.toggle_pin(id) {
+            Ok(Some(state)) if as_json => print_json(&json!({"id": id, "pinned": state}), EXIT_OK),
+            Ok(Some(state)) => {
+                println!(
+                    "{id}：{}",
+                    if state {
+                        "已置顶"
+                    } else {
+                        "已取消置顶"
+                    }
+                );
+                EXIT_OK
+            }
+            Ok(None) if as_json => {
+                print_json(&json!({"error": "找不到该历史记录 ID。"}), EXIT_CONFIG)
+            }
+            Ok(None) => {
+                eprintln!("找不到该历史记录 ID：{id}");
+                EXIT_CONFIG
+            }
+            Err(error) if as_json => print_json(&json!({"error": error.to_string()}), EXIT_IO),
+            Err(error) => {
+                eprintln!("更新置顶失败：{error}");
+                EXIT_IO
+            }
+        };
+    }
+    if let Some(id) = delete {
+        return match history.remove(id) {
+            Ok(true) if as_json => print_json(&json!({"deleted": id}), EXIT_OK),
+            Ok(true) => {
+                println!("已删除历史记录 {id}。");
+                EXIT_OK
+            }
+            Ok(false) if as_json => {
+                print_json(&json!({"error": "找不到该历史记录 ID。"}), EXIT_CONFIG)
+            }
+            Ok(false) => {
+                eprintln!("找不到该历史记录 ID：{id}");
+                EXIT_CONFIG
+            }
+            Err(error) if as_json => print_json(&json!({"error": error.to_string()}), EXIT_IO),
+            Err(error) => {
+                eprintln!("删除历史失败：{error}");
+                EXIT_IO
+            }
+        };
+    }
+    let entries = history.query(search, kind, pinned_only, limit);
+    if as_json {
+        return print_json(
+            &json!({
+                "path": history.path().display().to_string(),
+                "total": history.count(),
+                "entries": entries,
+            }),
+            EXIT_OK,
+        );
+    }
+    if entries.is_empty() {
+        println!("暂无匹配的本机历史记录。");
+        return EXIT_OK;
+    }
+    for entry in &entries {
+        let mark = if entry.pinned { "★ " } else { "" };
+        let src = entry.source.lines().next().unwrap_or("");
+        let dst = entry.result.lines().next().unwrap_or("");
+        println!(
+            "{mark}[{}] ({} · {}) {} => {}",
+            &entry.id[..entry.id.len().min(8)],
+            entry.kind,
+            entry.service,
+            src,
+            dst
+        );
+    }
+    EXIT_OK
+}
+
+fn doctor_command(as_json: bool) -> i32 {
+    let config_store = store();
+    let config_path = config_store.path().display().to_string();
+    let settings = match config_store.load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            if as_json {
+                return print_json(
+                    &json!({"ok": false, "config": {"path": config_path, "ok": false, "error": error.to_string()}}),
+                    EXIT_CONFIG,
+                );
+            }
+            eprintln!("配置异常：{error}");
+            return EXIT_CONFIG;
+        }
+    };
+    let rapid_ok = ribotran_core::rapid::check_files().is_ok();
+    let ecdict_ok = ribotran_core::service::definition(
+        ribotran_core::service::ServiceKind::Translate,
+        ribotran_core::config::OFFLINE_DICTIONARY,
+    )
+    .is_some_and(|def| {
+        ribotran_core::translate::translate(
+            def,
+            &ribotran_core::ServiceEntry::new(
+                ribotran_core::service::ServiceKind::Translate,
+                ribotran_core::config::OFFLINE_DICTIONARY,
+            ),
+            &ribotran_core::keychain::ServiceSecrets::new(),
+            "apple",
+            ribotran_core::language::Lang::En,
+            ribotran_core::language::Lang::ZhCn,
+        )
+        .is_ok()
+    });
+    let on_device_ai = crate::local_ai::available();
+    let http_live = settings.server_enabled
+        && crate::server::test_local_endpoint(settings.server_port, None, "GET", "/", None)
+            .is_ok_and(|(status, _, body)| status == 200 && body.contains("RiboTran"));
+    let history_count = config_store.history_store().count();
+    let mut tips = Vec::new();
+    if settings.translate_service == ribotran_core::config::MODEL_SERVICE
+        && !settings.is_model_service_complete(true)
+        && !on_device_ai
+    {
+        tips.push("当前未配置整句翻译模型，且本机 AI 不可用；可在「设置 → 翻译」选择 Google、配置大模型 API Key，或安装 Ollama 本机模型（qwen3:1.7b）。");
+    }
+    if settings.server_enabled && !http_live {
+        tips.push("配置已开启 HTTP 开放服务，但当前端口未监听；请确认 RiboTran 桌面端正在运行。");
+    }
+    if settings.server_enabled && !settings.server_auth_required && !settings.local_only {
+        tips.push("HTTP 服务未开启访问令牌保护；如需限制本机进程或浏览器调用，可在「开放服务 → 连接与安全」启用访问令牌。");
+    }
+    let report = json!({
+        "ok": rapid_ok && ecdict_ok,
+        "version": env!("CARGO_PKG_VERSION"),
+        "config": {
+            "path": config_path,
+            "exists": config_store.exists(),
+            "local_only": settings.local_only,
+            "save_history": settings.save_history,
+            "languages": {
+                "my": settings.my_language,
+                "foreign": settings.foreign_language,
+            },
+        },
+        "defaults": {
+            "translate": settings.translate_service,
+            "dictionary": settings.dictionary_service,
+            "recognize": settings.recognize_service,
+            "tts": settings.tts_service,
+            "writing": settings.writing_service.id(),
+            "collection": if settings.collection_service.is_empty() { Value::Null } else { json!(settings.collection_service) },
+        },
+        "bundled": {
+            "ecdict_ready": ecdict_ok,
+            "rapid_ocr_ready": rapid_ok,
+        },
+        "runtimes": {
+            "apple_foundation_models": on_device_ai,
+        },
+        "open_service": {
+            "enabled": settings.server_enabled,
+            "port": settings.server_port,
+            "lan": settings.server_lan,
+            "auth_required": settings.server_auth_required,
+            "listening": http_live,
+        },
+        "history": {
+            "enabled": settings.save_history,
+            "entries": history_count,
+        },
+        "tips": tips,
+    });
+    if as_json {
+        return print_json(
+            &report,
+            if rapid_ok && ecdict_ok {
+                EXIT_OK
+            } else {
+                EXIT_CHECK
+            },
+        );
+    }
+    let mark = |ok: bool| if ok { "✓" } else { "✗" };
+    println!("RiboTran {} 环境自检", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  {} 配置文件：{}",
+        mark(true),
+        config_store.path().display()
+    );
+    println!(
+        "  {} 处理策略：{}（{} ↔ {}）",
+        mark(true),
+        if settings.local_only {
+            "仅限本机处理"
+        } else {
+            "允许外部服务"
+        },
+        settings.my_language,
+        settings.foreign_language
+    );
+    println!(
+        "  {} 内置资产：离线英汉词典 {} · Rapid OCR {}",
+        mark(ecdict_ok && rapid_ok),
+        if ecdict_ok { "就绪" } else { "异常" },
+        if rapid_ok { "就绪" } else { "异常" }
+    );
+    println!(
+        "  {} 本机系统 AI：{}",
+        mark(on_device_ai),
+        if on_device_ai { "可用" } else { "不可用" }
+    );
+    println!(
+        "  · 默认服务：翻译={} · 查词={} · 识别={} · 朗读={} · 写作={}",
+        settings.translate_service,
+        settings.dictionary_service,
+        settings.recognize_service,
+        settings.tts_service,
+        settings.writing_service.id()
+    );
+    println!(
+        "  · 开放服务：{}（端口 {}，{}，{}）",
+        if settings.server_enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        },
+        settings.server_port,
+        if http_live { "监听中" } else { "未监听" },
+        if settings.server_auth_required {
+            "令牌保护"
+        } else {
+            "无令牌"
+        }
+    );
+    println!(
+        "  · 本机历史：{}（{} 条）",
+        if settings.save_history {
+            "已开启"
+        } else {
+            "已暂停"
+        },
+        history_count
+    );
+    if !tips.is_empty() {
+        println!("\n建议：");
+        for tip in tips {
+            println!("  - {tip}");
+        }
+    }
+    if rapid_ok && ecdict_ok {
+        EXIT_OK
+    } else {
+        EXIT_CHECK
     }
 }
 

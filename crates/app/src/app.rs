@@ -475,6 +475,7 @@ fn bind_keys(cx: &mut App) {
             KeyBinding::new(&primary("e"), panel::Explain, Some(context)),
             KeyBinding::new(&primary("["), panel::PreviousDraft, Some(context)),
             KeyBinding::new(&primary("]"), panel::NextDraft, Some(context)),
+            KeyBinding::new(&primary("y"), panel::ToggleHistory, Some(context)),
         ]);
     }
     bindings.extend([

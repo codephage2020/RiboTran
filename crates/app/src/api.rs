@@ -319,8 +319,8 @@ impl Tool {
         for (key, value) in fields {
             match key.as_str() {
                 "texts" | "services" if value.is_array() => (),
-                "local_only" | "check" | "save" if value.is_boolean() => (),
-                "local_only" | "check" | "save" | "texts" | "services" => {
+                "local_only" | "check" | "save" | "bilingual" if value.is_boolean() => (),
+                "local_only" | "check" | "save" | "bilingual" | "texts" | "services" => {
                     return Err(format!("{key} 格式无效。"));
                 }
                 "instruction" if value.as_str().is_some_and(|s| s.chars().count() > 2000) => {

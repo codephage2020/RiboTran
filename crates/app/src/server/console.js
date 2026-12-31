@@ -13,7 +13,7 @@ const labels = {
   text: "原文", result: "译文", texts: "段落", from: "原文语言", to: "目标语言", lang: "朗读语言",
   service: "服务", translate_service: "翻译服务", services: "对照引擎", action: "写作动作",
   draft: "已有译文", source: "来信原文（仅本机模型参考）", selection: "选词", style: "改写风格", instruction: "改写要求", content: "文档内容",
-  format: "文件格式", image_base64: "图片", check: "检查本机模型与声线"
+  format: "文件格式", bilingual: "双语对照导出", image_base64: "图片", check: "检查本机模型与声线"
 };
 const onlyLocal = new Set(["/detect", "/qr", "/card", "/services"]);
 const options = { brief: "精简", formal: "正式", casual: "口语", custom: "自定义" };

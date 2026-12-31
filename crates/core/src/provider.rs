@@ -168,7 +168,11 @@ impl ModelError {
     pub fn explanation(&self) -> String {
         match self {
             Self::IncompleteConfiguration(_) => {
-                "还没配置模型服务。按 ⌘, 打开设置的「翻译」页填写并保存。".to_string()
+                #[cfg(target_os = "macos")]
+                let shortcut = "⌘,";
+                #[cfg(not(target_os = "macos"))]
+                let shortcut = "Ctrl+,";
+                format!("还没配置模型服务。按 {shortcut} 打开设置的「翻译」页填写并保存。")
             }
             Self::InvalidRequest | Self::UnexpectedResponse(_) => {
                 "返回的内容无法识别。检查模型配置后重试；反复出现时在设置的「翻译」页调整。"

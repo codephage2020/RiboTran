@@ -55,13 +55,59 @@ pub fn check_files() -> Result<(), ServiceError> {
 }
 
 // RustO takes paths and loads the models into memory during initialization.
-// Give each process its own temporary directory and remove it immediately.
-// Only the bundled model files go here. Image data stays in memory.
+// Prefer a private, content-addressed cache directory so repeated CLI/MCP
+// invocations skip rewriting 6.1 MB on every launch. Fall back to a per-process
+// tempdir when the cache directory is unavailable. Image data stays in memory.
+fn cached_model_dir(cancel: &AtomicBool) -> Option<std::path::PathBuf> {
+    let base = dirs::cache_dir()?
+        .join("RiboTran")
+        .join("ppocrv6-tiny-f42c0fbd");
+    std::fs::create_dir_all(&base).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
+    for (name, bytes, _) in FILES {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let target = base.join(name);
+        let intact = std::fs::metadata(&target)
+            .ok()
+            .is_some_and(|m| m.is_file() && m.len() == bytes.len() as u64);
+        if !intact {
+            let mut temp = tempfile::NamedTempFile::new_in(&base).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = temp
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            std::io::Write::write_all(&mut temp, bytes).ok()?;
+            temp.persist(&target).ok()?;
+        }
+    }
+    Some(base)
+}
+
 fn load(cancel: &AtomicBool) -> Result<rusto::RustO, ServiceError> {
     check_active(cancel)?;
     check_files()?;
     let io_error =
         |_| ServiceError::Decode("无法展开内置 OCR 模型，请检查临时目录权限和可用空间。".into());
+    if let Some(dir) = cached_model_dir(cancel) {
+        check_active(cancel)?;
+        if let Ok(engine) = rusto::RustO::initialize(rusto::InitializeConfig::ppv6(
+            dir.join("det.onnx"),
+            dir.join("rec.onnx"),
+            dir.join("dict.txt"),
+        )) {
+            check_active(cancel)?;
+            return Ok(engine);
+        }
+    }
     let mut tmp = tempfile::Builder::new();
     #[cfg(unix)]
     {

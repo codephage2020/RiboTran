@@ -795,7 +795,8 @@ pub fn detect(text: &str) -> Option<Language> {
 /// The same detection with the full language set, used by service-based translation.
 pub fn detect_lang(text: &str) -> Option<Lang> {
     let sample: String = text.chars().take(SAMPLE_LIMIT).collect();
-    if sample.trim().is_empty() {
+    let trimmed = sample.trim();
+    if trimmed.is_empty() || is_non_prose_token(trimmed) {
         return None;
     }
     if sample.chars().any(is_kana) {
@@ -893,6 +894,30 @@ pub fn detect_lang(text: &str) -> Option<Lang> {
         return Some(Lang::En);
     }
     None
+}
+
+fn is_non_prose_token(trimmed: &str) -> bool {
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if trimmed.contains("://")
+        && url::Url::parse(trimmed)
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "ftp" | "file" | "mailto"))
+    {
+        return true;
+    }
+    if let Some((local, domain)) = trimmed.split_once('@')
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._%+-@".contains(&b))
+    {
+        return true;
+    }
+    false
 }
 
 fn has_english_context(sample: &str) -> bool {
@@ -1148,5 +1173,12 @@ mod tests {
         assert_eq!(detect_lang("안녕하세요"), Some(Lang::Ko));
         assert_eq!(detect_lang("Bonjour tout le monde"), Some(Lang::Fr));
         assert!(is_my_language("これは日本語です", "日本語"));
+    }
+
+    #[test]
+    fn urls_and_emails_are_not_misclassified_as_natural_language() {
+        assert_eq!(detect_lang("https://example.com/foo?bar=1"), None);
+        assert_eq!(detect_lang("http://127.0.0.1:60828/v1/services"), None);
+        assert_eq!(detect_lang("alice.smith@example.org"), None);
     }
 }

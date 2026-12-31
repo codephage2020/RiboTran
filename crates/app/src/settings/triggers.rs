@@ -185,6 +185,27 @@ impl SettingsView {
         }
     }
 
+    fn toggle_save_history(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.model.read(cx).settings.save_history;
+        if self.save_preference(cx, |next| next.save_history = enabled) {
+            self.say(if enabled {
+                "已开启本机翻译历史"
+            } else {
+                "已暂停保存翻译历史"
+            });
+        }
+    }
+
+    fn clear_all_history(&mut self, cx: &mut Context<Self>) {
+        let store = self.model.read(cx).store.history_store();
+        match store.clear(false) {
+            Ok(0) => self.say("暂无可清空的历史记录"),
+            Ok(n) => self.say(format!("已清空 {n} 条本机历史记录")),
+            Err(error) => self.fail(format!("清空历史失败：{error}")),
+        }
+        cx.notify();
+    }
+
     fn start_recording(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
         if self.recording.as_ref().is_some_and(|r| r.action == action) {
             self.cancel_recording(cx);
@@ -570,6 +591,91 @@ impl SettingsView {
                         settings.clipboard_monitor,
                         cx.listener(|this, _, _, cx| this.toggle_clipboard_monitor(cx)),
                     ))
+                    .child({
+                        let count = self.model.read(cx).store.history_store().count();
+                        let detail = shortcut_text(&if count > 0 {
+                            format!("仅保存在本机，按 ⌘Y 回看（已存 {count} 条）")
+                        } else {
+                            "仅保存在本机，按 ⌘Y 搜索和回看".to_string()
+                        });
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_h(px(32.))
+                            .child(
+                                div()
+                                    .id("save-history")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_h(px(32.))
+                                    .rounded(px(ui::INNER_RADIUS))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.surface_dim))
+                                    .tab_index(0)
+                                    .focus(|s| s.border_2().border_color(theme.accent))
+                                    .map(|el| {
+                                        accessible::button(
+                                            el,
+                                            format!(
+                                                "本机翻译历史，{}，{detail}",
+                                                if settings.save_history {
+                                                    "已开启"
+                                                } else {
+                                                    "已关闭"
+                                                }
+                                            ),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_save_history(cx)
+                                            }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(123.))
+                                            .flex_shrink_0()
+                                            .text_size(px(ui::ROW_TITLE))
+                                            .text_color(theme.text_primary)
+                                            .child("本机翻译历史"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(ui::CAPTION))
+                                            .line_height(px(ui::CAPTION_LINE))
+                                            .text_color(theme.text_secondary)
+                                            .child(detail),
+                                    ),
+                            )
+                            .when(count > 0, |row| {
+                                row.child(
+                                    TextButton::new("clear-history-settings", "清空")
+                                        .icon("icons/delete.svg")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.clear_all_history(cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("save-history-switch")
+                                    .cursor_pointer()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_save_history(cx)),
+                                    )
+                                    .child(toggle_switch(
+                                        theme,
+                                        "save-history-toggle",
+                                        settings.save_history,
+                                    )),
+                            )
+                    })
                     .child(settings_row(
                         theme,
                         "launch-at-login",
