@@ -252,6 +252,51 @@ fn labels_accept_one_edit_and_require_two_high_confidence_votes() {
     assert_eq!(reads, 0);
 }
 
+#[test]
+fn key_reads_accept_unanimous_medium_confidence_crops() {
+    let vote = |text: &str, score| (text.to_owned(), score);
+    let unanimous = [
+        vote("X", 0.50),
+        vote("X", 0.58),
+        vote("X", 0.68),
+        vote("X", 0.78),
+        vote("X", 0.68),
+    ];
+    assert_eq!(menu::accepted_key(&unanimous), Some("X"));
+
+    for votes in [
+        vec![
+            vote("X", 0.78),
+            vote("X", 0.78),
+            vote("X", 0.74),
+            vote("X", 0.73),
+            vote("个", 0.51),
+        ],
+        vec![
+            vote("X", 0.78),
+            vote("X", 0.77),
+            vote("X", 0.76),
+            vote("个", 0.51),
+        ],
+        vec![
+            vote("X", 0.90),
+            vote("X", 0.89),
+            vote("9", 0.88),
+            vote("9", 0.87),
+        ],
+    ] {
+        assert!(menu::accepted_key(&votes).is_none(), "{votes:?}");
+    }
+
+    let high_confidence = [
+        vote("9", 0.99),
+        vote("9", 0.98),
+        vote("9", 0.82),
+        vote("6", 0.70),
+    ];
+    assert_eq!(menu::accepted_key(&high_confidence), Some("9"));
+}
+
 fn rect(x: usize) -> geometry::Rect {
     geometry::Rect {
         x,
@@ -595,4 +640,45 @@ fn shift_like_letters_inside_word_keys_stay_in_the_key() {
     );
     let key = key.unwrap();
     assert_eq!((key.x, key.y, key.w, key.h), (14, 6, 30, 12));
+}
+
+fn paint_panel(image: &mut RgbImage, left: u32, top: u32, width: u32, height: u32) {
+    for y in top..top + height {
+        for x in left..left + width {
+            let border = y == top || y == top + height - 1 || x == left || x == left + width - 1;
+            let color = if border {
+                Rgb([108, 133, 124])
+            } else {
+                Rgb([56, 77, 70])
+            };
+            image.put_pixel(x, y, color);
+        }
+    }
+}
+
+#[test]
+fn decorative_keycap_frame_does_not_block_modifiers_or_the_key() {
+    let mut image = RgbImage::from_pixel(200, 48, Rgb([30, 47, 41]));
+    paint_panel(&mut image, 40, 4, 58, 40);
+    paint_pattern(&mut image, 48, 18, &COMMAND, Rgb([244, 252, 249]));
+    paint_shift(&mut image, 64, 18, 12, Rgb([141, 156, 151]));
+    paint_pattern(
+        &mut image,
+        82,
+        19,
+        &[
+            "######", "#.....", "#.....", "####..", "#.....", "#.....", "#.....", "#.....",
+            "######",
+        ],
+        Rgb([244, 252, 249]),
+    );
+
+    let (marks, key) = geometry::keycap(&image, &mut 500_000).unwrap();
+    assert_eq!(
+        marks.iter().map(|mark| mark.symbol).collect::<String>(),
+        "⌘⇧"
+    );
+    let key = key.unwrap();
+    assert!((82..=83).contains(&key.x), "{}", key.x);
+    assert!((6..=10).contains(&key.w), "{}", key.w);
 }

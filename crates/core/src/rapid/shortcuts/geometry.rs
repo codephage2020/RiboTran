@@ -298,14 +298,31 @@ impl Line {
         } else {
             self.column_threshold(thin)
         };
-        let mut top = self.height;
-        let mut bottom = 0;
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
         for (y, row) in self.ink.chunks_exact(self.width).enumerate() {
-            if row[l..r].iter().any(|&v| v > threshold) {
-                top = top.min(y);
-                bottom = y + 1;
+            let count = row[l..r].iter().filter(|&&v| v > threshold).count();
+            if count == 0 {
+                continue;
+            }
+            if let Some((_, bottom, ink)) = runs.last_mut()
+                && y <= *bottom + 2
+            {
+                *bottom = y + 1;
+                *ink += count;
+            } else {
+                runs.push((y, y + 1, count));
             }
         }
+        // A keycap outline can pass through the same columns above and
+        // below the glyph. Keep the stroke group with the most ink, while
+        // retaining the full height of word keys and disconnected glyphs.
+        let (top, bottom, _) = runs.into_iter().max_by(|a, b| {
+            a.2.cmp(&b.2).then_with(|| {
+                let da = (a.0 + a.1).abs_diff(self.height);
+                let db = (b.0 + b.1).abs_diff(self.height);
+                db.cmp(&da)
+            })
+        })?;
         let h = bottom.checked_sub(top)?;
         ((6..=48).contains(&h)
             && h * 100 >= self.height * min_height
@@ -316,6 +333,79 @@ impl Line {
                 w: r - l,
                 h,
             })
+    }
+
+    fn remove_keycap_frames(&mut self, budget: &mut usize) -> bool {
+        let pixels = self.width.saturating_mul(self.height);
+        if *budget < pixels {
+            *budget = 0;
+            return false;
+        }
+        *budget -= pixels;
+        let mask: Vec<bool> = self.ink.iter().map(|&value| value > self.faint).collect();
+        let mut seen = vec![false; pixels];
+        let mut pending = Vec::new();
+        let mut component = Vec::new();
+        for start in 0..pixels {
+            if !mask[start] || seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            pending.push(start);
+            component.clear();
+            let (mut left, mut right) = (self.width, 0);
+            let (mut top, mut bottom) = (self.height, 0);
+            while let Some(pixel) = pending.pop() {
+                component.push(pixel);
+                let x = pixel % self.width;
+                let y = pixel / self.width;
+                left = left.min(x);
+                right = right.max(x + 1);
+                top = top.min(y);
+                bottom = bottom.max(y + 1);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= self.width as isize || ny >= self.height as isize {
+                        continue;
+                    }
+                    let next = ny as usize * self.width + nx as usize;
+                    if mask[next] && !seen[next] {
+                        seen[next] = true;
+                        pending.push(next);
+                    }
+                }
+            }
+            let w = right - left;
+            let h = bottom - top;
+            let area = w * h;
+            let hollow = component.len() * 100 < area * 55;
+            let horizontal_rule = w * 100 >= self.height * 80 && h <= 5;
+            let vertical_rule = h * 100 >= self.height * 55 && w <= 5;
+            let key_frame = w * 100 >= self.height * 110 && h * 100 >= self.height * 45 && hollow;
+            let edge_fragment = bottom * 4 <= self.height || top * 4 >= self.height * 3;
+            if horizontal_rule || vertical_rule || key_frame || edge_fragment {
+                let (pad_x, pad_y) = if vertical_rule {
+                    (6, 2)
+                } else if horizontal_rule {
+                    (2, 4)
+                } else if edge_fragment {
+                    (2, 1)
+                } else {
+                    (3, 3)
+                };
+                for pixel in &component {
+                    let x = pixel % self.width;
+                    let y = pixel / self.width;
+                    for yy in y.saturating_sub(pad_y)..(y + pad_y + 1).min(self.height) {
+                        for xx in x.saturating_sub(pad_x)..(x + pad_x + 1).min(self.width) {
+                            self.ink[yy * self.width + xx] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     // Normalized correlation tolerates dark backgrounds and antialiasing.
@@ -531,10 +621,15 @@ impl Line {
             consider('⌘', score, 0.64);
         }
         if (0.70..=2.60).contains(&ratio) {
-            consider('⌥', self.shape_score(b, OPTION, budget), 0.60);
+            let score = self.shape_score(b, OPTION, budget);
+            consider('⌥', score, 0.60);
         }
         if (0.48..=1.32).contains(&ratio) {
-            consider('⇧', self.shape_score(b, SHIFT, budget), 0.55);
+            let score = self.shape_score(b, SHIFT, budget);
+            // Thin outlined Shift glyphs lose their pale diagonals at low
+            // contrast. The arrow/bar/feet shape remains distinct even when
+            // only its brighter central strokes survive.
+            consider('⇧', score, 0.44);
         }
         if (1.08..=1.92).contains(&ratio) {
             let back = self.shape_score(b, DELETE, budget);
@@ -638,7 +733,10 @@ pub(super) fn keycap(image: &RgbImage, budget: &mut usize) -> Option<(Vec<Mark>,
     if *budget == 0 {
         return None;
     }
-    let line = Line::new(image, true)?;
+    let mut line = Line::new(image, true)?;
+    if !line.remove_keycap_frames(budget) {
+        return None;
+    }
     let (strict, extra) = line.marks_split(budget, false, true);
     let mut candidates = strict;
     candidates.extend(extra);
@@ -733,8 +831,8 @@ fn read_keycap(line: &Line, proposed: &[Mark], thin: bool) -> Option<(Vec<Mark>,
     let mut last = 0;
     let mut start = line.width;
     for row in line.ink.chunks_exact(line.width) {
-        for (i, &v) in row.iter().enumerate().skip(end) {
-            if v > threshold {
+        for (i, &value) in row.iter().enumerate().skip(end) {
+            if value > threshold {
                 start = start.min(i);
                 last = last.max(i + 1);
             }

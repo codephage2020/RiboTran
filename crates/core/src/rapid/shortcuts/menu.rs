@@ -108,18 +108,20 @@ fn read(
             }
         }
     }
+    let wanted = accepted_key(&votes)?.to_owned();
+    votes
+        .into_iter()
+        .filter(|vote| vote.0 == wanted)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|vote| vote.0)
+}
+
+pub(super) fn accepted_key(votes: &[(String, f32)]) -> Option<&str> {
     let best = votes.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
     let agreeing = votes.iter().filter(|vote| vote.0 == best.0).count();
-    if agreeing >= 3 && best.1 >= 0.80 {
-        let wanted = best.0.clone();
-        votes
-            .into_iter()
-            .filter(|vote| vote.0 == wanted)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|vote| vote.0)
-    } else {
-        None
-    }
+    let accepted = agreeing >= 3 && best.1 >= 0.80
+        || agreeing >= 4 && agreeing == votes.len() && best.1 >= 0.75;
+    accepted.then_some(best.0.as_str())
 }
 
 pub(super) fn key_text(text: &str) -> Option<String> {
@@ -283,11 +285,12 @@ pub(super) fn refine(
     }
     rows.sort_by_key(|r| r.y);
     let x = items[rows[0].index].frame.left;
-    if rows.iter().any(|r| {
-        (r.right - rows[0].right).abs() > r.h || (items[r.index].frame.left - x).abs() > r.h as f32
-    }) || rows
-        .windows(2)
-        .any(|a| a[1].y - a[0].y < a[0].h.max(a[1].h))
+    if rows
+        .iter()
+        .any(|r| (items[r.index].frame.left - x).abs() > r.h as f32)
+        || rows
+            .windows(2)
+            .any(|a| a[1].y - a[0].y < a[0].h.max(a[1].h))
     {
         return;
     }
@@ -325,22 +328,18 @@ pub(super) fn refine(
             .flat_map(|&i| items[i].text.chars())
             .filter(|c| !c.is_whitespace())
             .collect();
-        // Never drop an existing key. A fragment over a modifier can
-        // itself look like an unrelated letter, digit or arrow.
-        let rest = if let Some(rest) = prev.strip_suffix(&key) {
-            rest
-        } else if row.key.is_some_and(|k| {
-            old.iter().all(|&i| {
-                let f = items[i].frame;
-                f.left + f.width <= k.x as f32
-            })
-        }) {
-            &prev
-        } else {
-            continue;
-        };
-        if rest.chars().count() > row.symbols.chars().count() {
-            continue;
+        // A key read by several independent crops can replace a partial or
+        // wrong OCR fragment inside this shortcut column. When geometry
+        // contains no separate key, retain the stricter suffix check.
+        if row.key.is_none() {
+            let rest = if let Some(rest) = prev.strip_suffix(&key) {
+                rest
+            } else {
+                continue;
+            };
+            if rest.chars().count() > row.symbols.chars().count() {
+                continue;
+            }
         }
         if let Some(label) = label_text(engine, image, &items[row.index], cancel, &mut label_reads)
         {
