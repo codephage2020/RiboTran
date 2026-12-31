@@ -59,21 +59,22 @@ fn bitmap(bg: u8, fg: u8, rows: &[&str]) -> RgbImage {
     image
 }
 
+const COMMAND: [&str; 11] = [
+    ".##.....##.",
+    "#..#...#..#",
+    "#..#...#..#",
+    ".#########.",
+    "...#...#...",
+    "...#...#...",
+    "...#...#...",
+    ".#########.",
+    "#..#...#..#",
+    "#..#...#..#",
+    ".##.....##.",
+];
+
 #[test]
 fn four_loops_survive_reversed_contrast_but_plain_arrows_and_letters_do_not() {
-    let command = [
-        ".##.....##.",
-        "#..#...#..#",
-        "#..#...#..#",
-        ".#########.",
-        "...#...#...",
-        "...#...#...",
-        "...#...#...",
-        ".#########.",
-        "#..#...#..#",
-        "#..#...#..#",
-        ".##.....##.",
-    ];
     let other = [
         "...#.....#....#",
         "..###....#....#",
@@ -85,7 +86,7 @@ fn four_loops_survive_reversed_contrast_but_plain_arrows_and_letters_do_not() {
         "...#.....#....#",
     ];
     for (bg, fg) in [(0, 255), (255, 0)] {
-        let image = bitmap(bg, fg, &command);
+        let image = bitmap(bg, fg, &COMMAND);
         assert!(geometry::detect(&image, &mut 0).is_empty());
         let marks = geometry::detect(&image, &mut 200_000);
         assert_eq!(marks.iter().map(|m| m.symbol).collect::<String>(), "⌘");
@@ -94,7 +95,7 @@ fn four_loops_survive_reversed_contrast_but_plain_arrows_and_letters_do_not() {
         assert_ne!(draw(&image, &marks, 'X').unwrap(), original);
         assert_eq!(image, original);
     }
-    assert!(geometry::detect(&bitmap(180, 200, &command), &mut 200_000).is_empty());
+    assert!(geometry::detect(&bitmap(180, 200, &COMMAND), &mut 200_000).is_empty());
 }
 
 #[test]
@@ -104,4 +105,56 @@ fn uncertain_or_clipped_glyphs_are_skipped() {
     assert!(draw(&image, std::slice::from_ref(&m), 'X').is_some());
     m.y = 1;
     assert!(draw(&image, &[m], 'X').is_none());
+}
+
+#[test]
+fn faint_modifiers_need_a_clear_key_and_a_shared_budget() {
+    for (bg, fg) in [(0, 94), (255, 161)] {
+        let mut image = bitmap(bg, fg, &COMMAND);
+        // A single command symbol has no key.
+        assert!(geometry::keycap(&image, &mut 200_000).is_none());
+        for y in 6..17 {
+            for x in 19..25 {
+                if y == 6 || y == 11 || y == 16 || x == 19 {
+                    image.put_pixel(x, y, Rgb([255 - bg; 3]));
+                }
+            }
+        }
+        // A low-contrast modifier next to a strong E is absent from the
+        // normal inline parse. The menu pass can resolve the two regions.
+        assert!(geometry::detect(&image, &mut 200_000).is_empty());
+        assert!(geometry::keycap(&image, &mut 0).is_none());
+        let (marks, key) = geometry::keycap(&image, &mut 200_000).unwrap();
+        assert_eq!(marks.iter().map(|m| m.symbol).collect::<String>(), "⌘");
+        let key = key.unwrap();
+        assert_eq!((key.x, key.y, key.w, key.h), (19, 6, 6, 11));
+        // An unrelated stroke before the sequence invalidates the shortcut.
+        image.put_pixel(1, 7, Rgb([255 - bg; 3]));
+        assert!(geometry::keycap(&image, &mut 200_000).is_none());
+    }
+}
+
+#[test]
+fn mixed_contrast_modifiers_keep_the_fainter_symbol() {
+    for (bg, faint_fg) in [(0, 94), (255, 161)] {
+        let faint = bitmap(bg, faint_fg, &COMMAND);
+        let strong = bitmap(bg, 255 - bg, &COMMAND);
+        let mut image = RgbImage::from_pixel(44, 24, Rgb([bg; 3]));
+        for (x, y, pixel) in faint.enumerate_pixels() {
+            image.put_pixel(x, y, *pixel);
+        }
+        for (x, y, pixel) in strong.enumerate_pixels() {
+            image.put_pixel(x + 16, y, *pixel);
+        }
+        for y in 6..18 {
+            for x in 36..43 {
+                if y == 6 || y == 17 || x == 36 || x == 42 {
+                    image.put_pixel(x, y, Rgb([255 - bg; 3]));
+                }
+            }
+        }
+        let (marks, key) = geometry::keycap(&image, &mut 200_000).unwrap();
+        assert_eq!(marks.iter().map(|m| m.symbol).collect::<String>(), "⌘⌘");
+        assert_eq!((key.unwrap().x, key.unwrap().y), (36, 6));
+    }
 }

@@ -13,7 +13,8 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
-pub const CONFLICT: &str = "生成的星期或相对日期与原文不一致，已保留原文。请核对日期后重试。";
+pub const CONFLICT: &str =
+    "生成的星期、相对日期或时间限制与原文不一致，已保留原文。请核对时间后重试。";
 
 /// Use the author's text, not an incoming invitation or an example from the prompt.
 #[derive(Clone, Default)]

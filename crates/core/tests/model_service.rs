@@ -661,6 +661,40 @@ mod local_models {
     }
 
     #[test]
+    fn an_earliest_time_is_never_returned_as_a_deadline() {
+        let wrong =
+            br#"{"message":{"content":"I can arrive by 8:40 a.m. at the earliest."},"done":true}"#;
+        let right = br#"{"message":{"content":"I can arrive no earlier than 8:40."},"done":true}"#;
+        for (second, ok) in [(right.as_slice(), true), (wrong.as_slice(), false)] {
+            let runtime = Runtime::new(vec![
+                ("get /api/tags ", QWEN.as_bytes()),
+                ("post /api/chat ", wrong),
+                ("post /api/chat ", second),
+            ]);
+            let (def, entry) = runtime.service(ServiceKind::Translate, "qwen3");
+            let source = "我最早八点四十才能到。";
+            let result =
+                translate::translate(def, &entry, &NoSecrets, source, Lang::ZhCn, Lang::En);
+            if ok {
+                assert_eq!(result.unwrap().text, "I can arrive no earlier than 8:40.");
+            } else {
+                assert!(result.unwrap_err().to_string().contains("时间限制"));
+            }
+            let requests = runtime.worker.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["model"], requests[1]["model"]);
+            let retry = &requests[1]["messages"];
+            assert!(
+                retry[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no earlier than")
+            );
+            assert_eq!(retry[1]["content"], source);
+        }
+    }
+
+    #[test]
     fn retry_only_the_conflicting_relative_dates_with_the_original_text() {
         let wrong = br#"{"message":{"content":"Tomorrow, then in three days."},"done":true}"#;
         let right =

@@ -1,5 +1,5 @@
 //! Check dates against the writer's words, independently of the incoming message.
-use super::weekdays::Weekdays;
+use super::{clock::Limit, weekdays::Weekdays};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -115,6 +115,7 @@ pub struct Dates {
     weekdays: Weekdays,
     relative: Vec<(&'static str, Relative)>,
     change: Option<Change>,
+    limit: Option<Limit>,
 }
 
 #[derive(Clone, Copy)]
@@ -168,14 +169,18 @@ impl Dates {
             weekdays,
             relative,
             change,
+            limit: Limit::chinese(text),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.weekdays.is_empty() && self.relative.is_empty()
+        self.weekdays.is_empty() && self.relative.is_empty() && self.limit.is_none()
     }
 
     pub fn matches(&self, output: &str) -> bool {
+        if self.limit.is_some_and(|limit| !limit.matches(output)) {
+            return false;
+        }
         // "to B from A" expresses the same move as "from A to B".
         if matches!(self.change, Some(Change::Relative)) {
             let mut actual = english(output, true);
@@ -234,7 +239,19 @@ impl Dates {
         }
     }
 
+    pub fn append_clock_hint(&self, rules: &mut String) {
+        if let Some(limit) = self.limit {
+            rules.push_str(limit.hint());
+        }
+    }
+
     pub fn reminder(&self) -> String {
+        let mut hint = self.date_reminder();
+        self.append_clock_hint(&mut hint);
+        hint
+    }
+
+    fn date_reminder(&self) -> String {
         let change = match (
             self.change,
             self.weekdays.single(),

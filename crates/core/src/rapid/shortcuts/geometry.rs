@@ -145,6 +145,7 @@ struct Line {
     ink: Vec<u8>,
     width: usize,
     threshold: u8,
+    faint: u8,
     height: usize,
 }
 impl Line {
@@ -194,21 +195,76 @@ impl Line {
             width: image.width() as usize,
             height: image.height() as usize,
             threshold,
+            faint: bg + ((fg - bg) as f32 * 0.30).round() as u8,
         })
     }
 
+    fn column_threshold(&self, thin: bool) -> u8 {
+        if thin { self.faint } else { self.threshold }
+    }
+
+    // A regular pass can stop at one clear modifier and a key while a paler
+    // modifier earlier in the same column remains below its threshold.
+    fn faint_outside(&self, marks: &[Mark], key: Option<Rect>) -> bool {
+        let end = key
+            .map(|k| k.x)
+            .or_else(|| marks.last().map(|m| m.x + m.w + self.height * 2))
+            .unwrap_or(self.width)
+            .min(self.width);
+        if end < 4 {
+            return false;
+        }
+        let mut columns = vec![false; end];
+        for row in self.ink.chunks_exact(self.width) {
+            for (column, &value) in columns.iter_mut().zip(&row[..end]) {
+                *column |= value > self.faint;
+            }
+        }
+        for mark in marks {
+            let left = mark.x.min(end);
+            let right = (mark.x + mark.w).min(end);
+            if left < right {
+                columns[left..right].fill(false);
+            }
+        }
+        let mut run = 0;
+        for column in columns {
+            run = if column { run + 1 } else { 0 };
+            if run >= 4 {
+                return true;
+            }
+        }
+        false
+    }
+
     // A line frame may include thin rules at its edges.
-    fn bounds(&self, l: usize, r: usize) -> Option<Rect> {
+    fn bounds(&self, l: usize, r: usize, thin: bool) -> Option<Rect> {
+        // Small modifiers can be much paler than a neighbouring key.
+        // Keep their antialiased edges out of the vertical extent.
+        let threshold = if thin && r - l <= 16 {
+            let peak = self
+                .ink
+                .chunks_exact(self.width)
+                .flat_map(|row| &row[l..r])
+                .copied()
+                .max()?;
+            self.faint + peak.saturating_sub(self.faint) / 6
+        } else {
+            self.column_threshold(thin)
+        };
+        let min_height = if thin { 12 } else { 19 };
         let mut top = self.height;
         let mut bottom = 0;
         for (y, row) in self.ink.chunks_exact(self.width).enumerate() {
-            if row[l..r].iter().any(|&v| v > self.threshold) {
+            if row[l..r].iter().any(|&v| v > threshold) {
                 top = top.min(y);
                 bottom = y + 1;
             }
         }
         let h = bottom.checked_sub(top)?;
-        ((6..=48).contains(&h) && h * 100 >= self.height * 19 && h * 100 <= self.height * 82)
+        ((6..=48).contains(&h)
+            && h * 100 >= self.height * min_height
+            && h * 100 <= self.height * 82)
             .then_some(Rect {
                 x: l,
                 y: top,
@@ -284,16 +340,17 @@ pub(super) fn detect(im: &RgbImage, budget: &mut usize) -> Vec<Mark> {
     let Some(line) = Line::new(im, false) else {
         return vec![];
     };
-    line.marks(budget)
+    line.marks(budget, false)
 }
 
 impl Line {
-    fn marks(&self, budget: &mut usize) -> Vec<Mark> {
+    fn marks(&self, budget: &mut usize, thin: bool) -> Vec<Mark> {
         let line = self;
+        let threshold = self.column_threshold(thin);
         let mut columns = vec![false; line.width];
         for row in line.ink.chunks_exact(line.width) {
             for (col, &v) in columns.iter_mut().zip(row) {
-                *col |= v > line.threshold;
+                *col |= v > threshold;
             }
         }
         let mut out = vec![];
@@ -310,7 +367,7 @@ impl Line {
             if r - l < 4 || r - l > line.height || *budget == 0 {
                 continue;
             }
-            let Some(mut b) = line.bounds(l, r) else {
+            let Some(mut b) = line.bounds(l, r, thin) else {
                 continue;
             };
             let mut ratio = b.w as f32 / b.h as f32;
@@ -319,7 +376,7 @@ impl Line {
             if (1.24..1.92).contains(&ratio)
                 && b.w >= 12
                 && b.h * 100 < line.height * 62
-                && let Some(half) = line.bounds(l, l + b.w.div_ceil(2))
+                && let Some(half) = line.bounds(l, l + b.w.div_ceil(2), thin)
                 && (0.82..=1.22).contains(&(half.w as f32 / half.h as f32))
                 && line.matches(half, COMMAND, 0.72, budget)
             {
@@ -365,7 +422,27 @@ impl Line {
 /// Return the remaining, unlabelled key for an independent read.
 pub(super) fn keycap(image: &RgbImage, budget: &mut usize) -> Option<(Vec<Mark>, Option<Rect>)> {
     let line = Line::new(image, true)?;
-    let marks = line.marks(budget);
+    let Some((marks, key)) = read_keycap(&line, budget, false) else {
+        return (*budget > 0)
+            .then(|| read_keycap(&line, budget, true))
+            .flatten();
+    };
+    // Keep the first complete read unless lower-contrast ink reveals
+    // additional modifiers before the key. Use the same shared budget.
+    if marks.len() < 4
+        && *budget > 0
+        && line.faint_outside(&marks, key)
+        && let Some(thin) = read_keycap(&line, budget, true)
+        && thin.0.len() > marks.len()
+    {
+        return Some(thin);
+    }
+    Some((marks, key))
+}
+
+fn read_keycap(line: &Line, budget: &mut usize, thin: bool) -> Option<(Vec<Mark>, Option<Rect>)> {
+    let threshold = line.column_threshold(thin);
+    let marks = line.marks(budget, thin);
     if !(1..=4).contains(&marks.len())
         || marks
             .iter()
@@ -378,13 +455,13 @@ pub(super) fn keycap(image: &RgbImage, budget: &mut usize) -> Option<(Vec<Mark>,
     for row in line.ink.chunks_exact(line.width) {
         let mut end = 0;
         for m in &marks {
-            if row[end..m.x].iter().any(|&z| z > line.threshold) {
+            if row[end..m.x].iter().any(|&z| z > threshold) {
                 return None;
             }
             end = m.x + m.w;
         }
         for (i, &v) in row.iter().enumerate().skip(end) {
-            if v > line.threshold {
+            if v > threshold {
                 start = start.min(i);
                 last = last.max(i + 1);
             }
@@ -392,7 +469,7 @@ pub(super) fn keycap(image: &RgbImage, budget: &mut usize) -> Option<(Vec<Mark>,
     }
     let m = marks.last()?;
     let key = if last > 0 {
-        let b = line.bounds(start, last)?;
+        let b = line.bounds(start, last, thin)?;
         if start - m.x - m.w > line.height * 2 || b.h < 8 || b.w > line.height * 4 || b.w * 4 < b.h
         {
             return None;

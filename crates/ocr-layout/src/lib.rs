@@ -59,7 +59,7 @@ pub fn render(regions: Vec<Region>) -> String {
     render_rgb(regions, 0, &[])
 }
 
-/// Use horizontal and vertical rules in a tightly packed RGB8 raster to
+/// Use visible rules and header bands in a tightly packed RGB8 raster to
 /// distinguish two-column tables from independent labels and paragraphs.
 pub fn render_rgb(mut regions: Vec<Region>, width: u32, rgb: &[u8]) -> String {
     regions.retain(|r| !r.text.trim().is_empty());

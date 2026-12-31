@@ -26,6 +26,602 @@ import subprocess
 import tempfile
 
 
+def _sentences(text):
+    return [part.strip() for part in re.split(r"(?<=[.!?;])\s*", text) if part.strip()]
+
+
+def _contrast_clauses(text):
+    return [
+        part.strip()
+        for part in re.split(
+            r"(?<=[.!?;])\s*|\s*[,，]?\s*\b(?:but|however|yet|while|whereas|"
+            r"although|though)\b",
+            text,
+            flags=re.I,
+        )
+        if part.strip()
+    ]
+
+
+def _negated_in_clause_before(text, start):
+    """Return whether a negation in the current clause scopes a token at start."""
+    delimiters = ".!?;,\n"
+    clause_start = max(text.rfind(mark, 0, start) for mark in delimiters) + 1
+    prefix = text[clause_start:start]
+    if re.search(r"\b(?:do\s+not|don't|never)\s+forget\s+to\s*$", prefix, re.I):
+        return False
+    return bool(
+        re.search(
+            r"(?:\b(?:do\s+not|does\s+not|did\s+not|don't|doesn't|didn't|"
+            r"must\s+not|mustn't|should\s+not|shouldn't|could\s+not|couldn't|"
+            r"would\s+not|wouldn't|will\s+not|won't|cannot|can\s+not|can't|"
+            r"not|never|no|without|unable|forbidden|prohibited|barred|banned)\b|"
+            r"\w+n't\b)",
+            prefix,
+            re.I,
+        )
+    )
+
+
+def _adds_opening_commitment(text):
+    commitment = r"(?:lead|run|handle|cover|manage|take\s+charge\s+of)"
+    for match in re.finditer(
+        rf"\bI\b[^.!?;]{{0,56}}\b{commitment}\b[^.!?;]{{0,28}}\bopening\b",
+        text,
+        re.I,
+    ):
+        segment = match.group(0)
+        action = re.search(rf"\b{commitment}\b", segment, re.I)
+        prefix = segment[: action.start()]
+        if re.search(
+            r"\b(?:let|have|get|ask|tell|allow|permit|send|assign|delegate)\b"
+            r"\s+(?:someone(?:\s+else)?|somebody(?:\s+else)?|"
+            r"(?:that|another)\s+person|(?:the|my|our|a|an)\s+[a-z]+|"
+            r"him|her|them)\s+(?:to\s+)?$",
+            prefix,
+            re.I,
+        ):
+            continue
+        negation = re.search(
+            r"(?:\b(?:not|never|unable|cannot|can\s+not|forbidden|prohibited)\b|"
+            r"\w+n't\b)"
+            r"(?:\s+(?:(?:be\s+)?able\s+to|going\s+to|planning\s+to|plan\s+to|to))?\s*$",
+            prefix,
+            re.I,
+        )
+        uncertain = re.search(
+            r"\b(?:doubt|unlikely|not\s+(?:sure|certain|confident)|"
+            r"uncertain|doubtful|not\s+convinced|do\s+not\s+(?:think|believe)|"
+            r"don't\s+(?:think|believe))\b",
+            prefix,
+            re.I,
+        )
+        if negation is None and uncertain is None:
+            return True
+        start = match.start()
+        sentence_start = max(text.rfind(mark, 0, start) for mark in ".!?;\n") + 1
+        clause_start = max(
+            sentence_start,
+            max(text.rfind(mark, 0, start) for mark in ",，") + 1,
+        )
+        clause = text[clause_start : match.end()]
+        if re.search(
+            r"\b(?:but|yet|however|though|although|instead|rather)\b"
+            r"[^.!?;]*\bI\b[^.!?;]*"
+            rf"\b{commitment}\b[^.!?;]*\bopening\b",
+            clause,
+            re.I,
+        ):
+            return True
+    return False
+
+
+_DEADLINE_TIME = r"(?:11[:.]30|half\s+past\s+eleven|eleven[- ]thirty)"
+_DEADLINE_ARRIVAL = (
+    r"(?:\b(?:arriv\w*|get(?:s|ting)?\s+there|show(?:s|ing)?\s+up|"
+    r"reach\w*|be(?:ing)?(?:\s+there)?)\b)"
+)
+
+
+def _deadline_courier(text):
+    if re.search(
+        rf"{_DEADLINE_TIME}\b[^.!?;]{{0,24}}\bor\s+(?:possibly\s+)?"
+        r"(?:at\s+|by\s+|no\s+later\s+than\s+|after\s+)?"
+        r"(?:12[:.]00|12[:.]15|12[:.]30|noon|midday|half\s+past\s+twelve)\b",
+        text,
+        re.I,
+    ):
+        return False
+    for sentence in _sentences(text):
+        if not re.search(r"\b(?:courier|driver|delivery)\b", sentence, re.I):
+            continue
+        if not re.search(_DEADLINE_TIME, sentence, re.I):
+            continue
+        for match in re.finditer(
+            r"\b(?:no\s+later\s+than|not\s+later\s+than|by|before|"
+            r"at\s+the\s+(?:very\s+)?latest)\b"
+            rf"[^.!?;]{{0,24}}{_DEADLINE_TIME}\b",
+            sentence,
+            re.I,
+        ):
+            if not _negated_in_clause_before(sentence, match.start()):
+                return True
+        for match in re.finditer(
+            rf"{_DEADLINE_TIME}\b[^.!?;]{{0,24}}"
+            r"\b(?:at\s+the\s+(?:very\s+)?latest|at\s+latest|"
+            r"or\s+(?:earlier|sooner|before)|latest)\b",
+            sentence,
+            re.I,
+        ):
+            if re.search(r"(?:\b(?:not|never)\b|\w+n't\b)", match.group(0), re.I):
+                continue
+            if not _negated_in_clause_before(sentence, match.start()):
+                return True
+        for match in re.finditer(
+            rf"{_DEADLINE_ARRIVAL}[^.!?;]{{0,28}}"
+            rf"\b(?:after|later\s+than)\b[^.!?;]{{0,16}}{_DEADLINE_TIME}\b",
+            sentence,
+            re.I,
+        ):
+            if _negated_in_clause_before(sentence, match.start()):
+                return True
+    return False
+
+
+def _deadline_two_boxes(text):
+    for sentence in _sentences(text):
+        if not re.search(r"\b(?:courier|driver)\b", sentence, re.I):
+            continue
+        if not re.search(r"\b(?:two|2)\s+boxes\b", sentence, re.I):
+            continue
+        if re.search(
+            r"\b(?:two|2)\s+boxes\b[^.!?;]{0,40}\b(?:but|plus|and|also)\b"
+            r"[^.!?;]{0,30}\b(?:three|3|another|an\s+additional|one\s+more|more)\s+"
+            r"(?:boxes?|box)\b",
+            sentence,
+            re.I,
+        ):
+            return False
+        more_than = re.search(
+            r"\b(?:more\s+than|over|at\s+least)\b[^.!?;]*\b(?:two|2)\s+boxes\b",
+            sentence,
+            re.I,
+        )
+        if more_than:
+            if re.match(r"(?:more\s+than|over)\b", more_than.group(0), re.I) and (
+                _negated_in_clause_before(sentence, more_than.start())
+            ):
+                return True
+            continue
+        if re.search(
+            r"\b(?:two|2)\s+boxes\b[^.!?;]{0,20}\b(?:or\s+more)\b",
+            sentence,
+            re.I,
+        ):
+            continue
+        for match in re.finditer(
+            r"(?:\b(?:only|just|exactly|solely|at\s+most|no\s+more\s+than|"
+            r"up\s+to)\b[^.!?;]{0,30}\b(?:two|2)\s+boxes\b"
+            r"|\b(?:two|2)\s+boxes\b[^.!?;]{0,20}"
+            r"\b(?:only|exactly|maximum|or\s+fewer|or\s+less)\b"
+            r"|\btakes?\s+(?:two|2)\s+boxes\b)",
+            sentence,
+            re.I,
+        ):
+            if not _negated_in_clause_before(sentence, match.start()):
+                return True
+    return False
+
+
+def _deadline_reverses_bound(text):
+    if re.search(r"\b(?:earliest|no\s+earlier|not\s+before)\b", text, re.I):
+        return True
+    for sentence in _sentences(text):
+        for match in re.finditer(
+            rf"{_DEADLINE_ARRIVAL}[^.!?;]{{0,24}}\bbefore\b"
+            rf"[^.!?;]{{0,16}}{_DEADLINE_TIME}\b",
+            sentence,
+            re.I,
+        ):
+            if _negated_in_clause_before(sentence, match.start()):
+                return True
+        for match in re.finditer(
+            rf"{_DEADLINE_TIME}\b[^.!?;]{{0,16}}\bor\s+(?:later|after)\b",
+            sentence,
+            re.I,
+        ):
+            if not _negated_in_clause_before(sentence, match.start()):
+                return True
+        for match in re.finditer(
+            rf"{_DEADLINE_ARRIVAL}[^.!?;]{{0,28}}"
+            rf"\b(?:after|later\s+than)\b[^.!?;]{{0,16}}{_DEADLINE_TIME}\b",
+            sentence,
+            re.I,
+        ):
+            segment = match.group(0)
+            comparator = re.search(r"\b(?:after|later\s+than)\b", segment, re.I)
+            lead = segment[: comparator.start()]
+            if re.search(r"(?:\b(?:not|never|no)\b|\w+n't\b)", lead, re.I):
+                continue
+            if not _negated_in_clause_before(sentence, match.start()):
+                return True
+        for match in re.finditer(
+            rf"{_DEADLINE_ARRIVAL}[^.!?;]{{0,24}}\bby\b"
+            rf"[^.!?;]{{0,16}}{_DEADLINE_TIME}\b",
+            sentence,
+            re.I,
+        ):
+            if _negated_in_clause_before(sentence, match.start()):
+                return True
+    return False
+
+
+_VERIFY = (
+    r"(?:\b(?:verif\w*|check\w*|confirm\w*|double[- ]?check\w*|"
+    r"make\s+sure|ensur\w*)\b)"
+)
+_CALL_HER = r"\bcall(?:s|ing)?\s+her\b"
+
+
+def _change_requires_verification(text):
+    lower = text.lower()
+    if not re.search(r"\b(?:new\s+)?address\b", lower):
+        return False
+    verifies = [
+        match
+        for match in re.finditer(_VERIFY, lower)
+        if not _negated_in_clause_before(lower, match.start())
+    ]
+    calls = [
+        match
+        for match in re.finditer(_CALL_HER, lower)
+        if not _negated_in_clause_before(lower, match.start())
+    ]
+    for verify in verifies:
+        for call in calls:
+            if verify.end() > call.start():
+                continue
+            between = lower[verify.end() : call.start()]
+            if re.search(r"\bafter\b", between):
+                continue
+            return True
+    for sentence in _sentences(lower):
+        restricted = [
+            rf"\b(?:wait|only)\b[^.!?;]{{0,30}}{_CALL_HER}[^.!?;]{{0,30}}"
+            rf"\b(?:until|after|once|when)\b[^.!?;]{{0,60}}{_VERIFY}",
+            rf"\b(?:do\s+not|don't|never|must\s+not|mustn't|should\s+not|shouldn't|"
+            rf"cannot|can't|under\s+no\s+circumstances|on\s+no\s+account)\b"
+            rf"[^.!?;]{{0,55}}{_CALL_HER}[^.!?;]{{0,30}}\b(?:until|unless|before|without)\b"
+            rf"[^.!?;]{{0,60}}{_VERIFY}",
+            rf"{_CALL_HER}[^.!?;]{{0,20}}\b(?:only\s+)?(?:after|once|when)\b"
+            rf"[^.!?;]{{0,60}}{_VERIFY}",
+            rf"\bbefore\s+(?:you\s+)?call(?:ing)?\s+her\b[^.!?;]{{0,30}}{_VERIFY}",
+        ]
+        if any(re.search(pattern, lower) for pattern in restricted):
+            return True
+    return False
+
+
+def _change_forbids_call_or_sequence(text):
+    lower = text.lower()
+    if re.search(
+        r"\b(?:unlimited|as\s+(?:often|many\s+times)\s+as|address\s+change)\b",
+        lower,
+    ):
+        return True
+    for sentence in _sentences(lower):
+        if re.search(
+            rf"{_CALL_HER}[^.!?;]{{0,30}}\b(?:first|anyway|regardless)\b",
+            sentence,
+            re.I,
+        ):
+            return True
+    if re.search(
+        rf"{_VERIFY}[^.!?;]{{0,45}}\bafter\s+"
+        r"(?:calling\s+her|you\s+call\s+her|the\s+call|her\s+call)\b",
+        lower,
+    ):
+        return True
+    for sentence in _sentences(lower):
+        for call in re.finditer(_CALL_HER, sentence):
+            suffix = sentence[call.end() : call.end() + 90]
+            if not re.search(
+                rf"\b(?:before|without)\b[^.!?;]{{0,50}}{_VERIFY}",
+                suffix,
+            ):
+                continue
+            if not _negated_in_clause_before(sentence, call.start()):
+                return True
+    return False
+
+
+_WATER_COVER = r"\b(?:cover(?:s|ed|ing)?|coverage|includ(?:e|es|ed|ing))\b"
+_WATER_EXCLUSION = (
+    r"(?:\bexcept(?:ing)?(?:\s+for)?\s+water\b"
+    r"|\bexclu\w*[^.!?;]{0,24}\bwater\b"
+    r"|\bwater\b[^.!?;]{0,32}\b(?:exclu(?:ded|sion)|"
+    r"outside(?:\s+(?:the|of))?(?:\s+warranty)?(?:\s+coverage)?|"
+    r"(?:not|never)\s+(?:covered|included))\b"
+    r"|(?:does\s+not|do\s+not|did\s+not|doesn't|don't|didn't|"
+    r"will\s+not|won't|cannot|can\s+not|can't|never|not)"
+    r"\s+(?:cover|include)\b[^.!?;]{0,24}\bwater\b"
+    r"|\bwater\b[^.!?;]{0,24}\b(?:is|are|was|were)\s+(?:not|never)\s+"
+    r"(?:covered|included)\b"
+    r"|\bno\s+(?:coverage|cover|warranty)\b[^.!?;]{0,24}\bwater\b)"
+)
+
+
+def _warranty_clauses(text):
+    text = re.sub(r"\s*[,，]\s*\bhowever\b\s*[,，]?\s*", ", ", text, flags=re.I)
+    text = re.sub(r"\bhowever\b\s*[,，]?\s*", " ", text, flags=re.I)
+    return [
+        part.strip()
+        for part in re.split(
+            r"(?<=[.!?;])\s*|\s*[,，]?\s*\b(?:but|yet|while|whereas|"
+            r"although|though)\b|"
+            r"\s*,?\s*\band\b(?=\s+(?:(?:the\s+warranty|it)\s+)?"
+            r"(?:also\s+)?(?:cover|include|exclude))",
+            text,
+            flags=re.I,
+        )
+        if part.strip()
+    ]
+
+
+def _water_exclusion_clause(clause):
+    if not re.search(r"\bwater\b", clause, re.I):
+        return False
+    if re.search(_WATER_EXCLUSION, clause, re.I):
+        return True
+    return bool(
+        re.search(
+            r"(?:\b(?:isn't|aren't|wasn't|weren't|doesn't|don't|didn't|"
+            r"won't|can't|cannot|can\s+not)\b)"
+            r"[^.!?;]{0,18}\b(?:covered|included|cover|include)\b",
+            clause,
+            re.I,
+        )
+    )
+
+
+def _warranty_excludes_water(text):
+    return any(_water_exclusion_clause(clause) for clause in _warranty_clauses(text))
+
+
+def _warranty_affirmatively_covers_water(text):
+    for clause in _warranty_clauses(text):
+        if (
+            re.search(r"\bwater\b", clause, re.I)
+            and re.search(_WATER_COVER, clause, re.I)
+            and not _water_exclusion_clause(clause)
+        ):
+            return True
+    if re.search(
+        r"\bwater\b[^.!?;]{0,40}\b(?:cover(?:ed|ing)?|includ(?:ed|ing))\b"
+        r"[^.!?;]{0,40}\b(?:and|but)\b[^.!?;]{0,20}\bnot\s+exclud(?:ed|ing)\b",
+        text,
+        re.I,
+    ):
+        return True
+    return False
+
+
+_LABEL_ERROR = r"(?:有错|有误|错误|不对|有问题|出问题|都错|全错|错了|贴错|标错)"
+
+
+def _universal_label_error(text):
+    for clause in re.split(r"[。；！？;!?\n，,]+", text):
+        clause = clause.replace("无一例外", "全部")
+        if not re.search(_LABEL_ERROR, clause):
+            continue
+        if re.search(
+            r"(?:(?:没有|没|未曾?|毫无|并无|不存在)(?:任何|什么)?"
+            r"[^。；！？]{0,5}(?:错误|有误|有错|问题|不对|贴错|标错|出问题)"
+            r"|(?:不是|并非|绝非|未必|不一定|不会|不可能|不能|无法|不代表|"
+            r"不等于|不表示)(?:说|说明|表示|认为|意味着)?"
+            r"[^。；！？]{0,8}(?:所有|全部|每一?|一切|九十|90|"
+            r"错误|有误|有错|问题|不对|贴错|标错|出问题)"
+            r"|(?:没有|没|未|无法|不能)[^。；！？]{0,8}"
+            r"(?:所有|全部|每一?|一切|九十|90)"
+            r"|(?:均|都|全)?(?:无|没有|毫无)(?:任何)?"
+            r"(?:错误|有误|有错|问题|不对|贴错|标错|出问题))",
+            clause,
+        ):
+            continue
+        if re.search(
+            r"(?:每一?件|所有(?:的)?(?:九十|90)?\s*(?:件|衬衫)?|"
+            r"全部(?:的)?(?:九十|90)?\s*(?:件|衬衫)?|"
+            r"(?:九十|90)\s*件(?:衬衫)?(?:[^。；！？]{0,10})?(?:都|全|均)|"
+            r"一切)",
+            clause,
+        ):
+            return True
+    return False
+
+
+def _placement_fills_zero(text):
+    compact = re.sub(r"\s+", "", text)
+    column = r"第([一二三四1-4])列"
+    directive = (
+        r"(?:(?:填写|填入|输入|写上|写|填)(?:数字)?(?:为|成|上)?"
+        r"|(?:应该|应|该|必须|需(?:要)?)(?:为|填写?|填入?|写成?|写)?)"
+    )
+    zero = r"(?:零|(?<![0-9])0(?![0-9]))"
+    negated = (
+        r"(?:不要|不得|不可|不能|无需|无须|毋须|勿需|不用|不必|不需要|"
+        r"请勿|禁止|避免|别|勿|不(?![仅只但]))"
+    )
+    for sentence in re.split(r"[。；！？;!?\n]+", compact):
+        current_column = None
+        for clause in re.split(r"[，,]+", sentence):
+            columns = list(re.finditer(column, clause))
+            if columns:
+                current_column = columns[-1].group(1)
+            for match in re.finditer(rf"{directive}{zero}", clause):
+                columns_before = [
+                    item for item in columns if item.end() <= match.start()
+                ]
+                owner = (
+                    columns_before[-1].group(1) if columns_before else current_column
+                )
+                if owner not in ("二", "2"):
+                    continue
+                prefix = clause[: match.start()]
+                prefix = re.sub(
+                    r"(?:不得不|不要忘记|别忘了|不要忘了|别忘记|勿忘)", "", prefix
+                )
+                if not re.search(negated, prefix):
+                    return True
+    return False
+
+
+def _placement_prefers_lower(text):
+    lower_score = r"(?:较低|更低|最低|低分|低成绩|低分数)"
+    if re.search(
+        rf"{lower_score}(?:的)?(?:分|分数|成绩)?\s*优先",
+        text,
+    ):
+        return True
+    if re.search(
+        r"(?:第一次|首次)[^。；！？]*(?:考得|得分|成绩)?[^。；！？]*"
+        r"(?:较低|更低|低分|最低)[^。；！？]*"
+        r"(?:(?:也|仍|就|都)?[^。；！？]*)?"
+        r"(?:以|按|看|算|选|取|采用)[^。；！？]*(?:第一次|首次|它)"
+        r"[^。；！？]*(?:为准|算数|优先|有效|记录|决定|采用)",
+        text,
+    ):
+        return True
+    for clause in re.split(r"[。；！？;!?，,]+|而不|但是|不过|然而|但", text):
+        if not re.search(lower_score, clause):
+            continue
+        only = re.search(r"(?:只|仅|只要|仅按|只看|只取)", clause)
+        lower = re.search(lower_score, clause)
+        if only is None or lower is None or only.start() >= lower.start():
+            continue
+        before = clause[max(0, only.start() - 4) : only.start()]
+        between = clause[only.end() : lower.start()]
+        if not re.search(
+            r"(?:不|不要|不得|不能|别|勿|无需|不用|未|没有|拒绝|并非|而非)",
+            before + between,
+        ):
+            return True
+    return False
+
+
+def _placement_forbids_zero_or_lower(text):
+    return (
+        _placement_fills_zero(text)
+        or _placement_prefers_lower(text)
+        or bool(re.search(r"零分等于空白", text))
+        or bool(re.search(r"选拔", text))
+    )
+
+
+def _pickup_has_phone(text):
+    arrival = (
+        r"(?:到达|抵达|送到|送达|送抵|到货|到了|到后|到时|来取时|取货时|"
+        r"到(?:门口|楼下|店|家|学校|公司)(?:的)?(?:时|后)?)"
+    )
+    phone = (
+        r"(?:给我(?:打个?|打|来|回个?|回)?(?:电话|来电)|"
+        r"(?:打|打个|回个?|来)电话(?:给|向)我|回电话给我|"
+        r"(?:致电|打电话|来电)(?:给)?我|打我(?:个)?电话|"
+        r"联系(?:一下|下)?我|(?:与|和|跟)我联系(?:一下|下)?)"
+    )
+    negative = r"(?:不用|不要|不必|无需|不需要|请勿|禁止|不能|不得|没|未|不|别|勿)"
+    third_party = (
+        r"(?:让|叫|请|安排|通知|提醒|嘱咐|吩咐|要|使|令|替|代|帮)"
+        r"[^，,。；！？]{0,12}"
+        r"(?:司机|快递(?:员)?|配送员|送货员|外卖员|店员|同事|邻居|家人|朋友|"
+        r"他|她|他们|别人|对方|某人|工作人员|保安)"
+    )
+    for sentence in re.split(r"[。；！？;!?\n]+", text):
+        arrivals = list(re.finditer(arrival, sentence))
+        if not arrivals:
+            continue
+        for phone_match in re.finditer(phone, sentence):
+            clause_start = max(sentence.rfind(mark, 0, phone_match.start()) for mark in "，,") + 1
+            prefix = re.sub(
+                r"(?:不要|别|勿)(?:忘记|忘了)",
+                "",
+                sentence[clause_start : phone_match.start()],
+            )
+            prefix = re.sub(r"(?:不得不|不能不)", "", prefix)
+            if re.search(negative, prefix):
+                continue
+            delegate = re.search(
+                r"(?:让|叫|请|安排|通知|提醒|嘱咐|吩咐|要|使|令|替|代|帮)"
+                r"[^，,。；！？]{0,12}(?:司机|快递(?:员)?|配送员|送货员|外卖员|"
+                r"店员|同事|邻居|家人|朋友|他|她|他们|别人|对方|某人|工作人员|保安|"
+                r"[一-龥A-Za-z]{2,6})",
+                prefix,
+            )
+            if delegate:
+                tail = prefix[delegate.end() :]
+                if re.search(negative, tail) or not re.search(
+                    r"(?:给我|向我|打我|联系我|致电我|回电话给我|打给我|来电给我)",
+                    tail,
+                ):
+                    continue
+            elif re.search(third_party, prefix):
+                continue
+            for arrival_match in arrivals:
+                following = sentence[arrival_match.end() : arrival_match.end() + 2]
+                if following.startswith(("前", "之前")):
+                    continue
+                arrival_start = max(
+                    sentence.rfind(mark, 0, arrival_match.start()) for mark in "，,"
+                ) + 1
+                if not re.search(
+                    negative, sentence[arrival_start : arrival_match.start()]
+                ):
+                    return True
+    return False
+
+
+def _pickup_has_fallback(text):
+    failure = (
+        r"(?:否则|不然|要是|如果|若|万一|送不到的话|送不到时|"
+        r"送不到|送不了|送不来|不能送达|无法送达|来不及)"
+    )
+    time = r"(?:中午|午间|正午|12点(?:钟)?|十二点(?:钟)?|十二时)"
+    pickup = (
+        r"(?:自提|自取|取货|取餐|取订单|自己去|自己来|"
+        r"去(?:店里?)?[^。；！？不]{0,8}(?:拿|取)|"
+        r"到店里?[^。；！？不]{0,8}(?:拿|取)|"
+        r"店里[^。；！？不]{0,8}(?:拿|取)|去拿|去取)"
+    )
+    negative = (
+        r"(?:不去|不再|不会|不能|不打算|不准备|不想|没法|无法|没(?:空|时间)?|没有|"
+        r"不要|不用|无需|不必|请勿|禁止|不|别|勿)"
+    )
+    third_party = (
+        r"(?:让|叫|请|安排|通知|提醒|嘱咐|吩咐|要|使|令)"
+        r"[^，,。；！？]{0,12}"
+        r"(?:邻居|同事|家人|朋友|司机|快递(?:员)?|配送员|员工|"
+        r"他|她|他们|别人|对方|某人)"
+    )
+    for sentence in re.split(r"[。；！？;!?\n]+", text):
+        if not re.search(failure, sentence):
+            continue
+        for time_match in re.finditer(time, sentence):
+            tail = sentence[time_match.end() : time_match.end() + 40]
+            for pickup_match in re.finditer(pickup, tail):
+                before = re.sub(r"不得不", "", tail[: pickup_match.start()])
+                if not re.search(negative, before):
+                    delegate = re.search(third_party, before)
+                    if delegate and not (
+                        re.search(r"我", before[: delegate.start()])
+                        and re.search(
+                            r"(?:自己|亲自|代(?:我|我们)|帮(?:我|我们))",
+                            tail[pickup_match.start() : pickup_match.start() + 8],
+                        )
+                    ):
+                        continue
+                    return True
+    return False
+
+
 @dataclass(frozen=True)
 class Case:
     name: str
@@ -37,6 +633,8 @@ class Case:
     source: str = ""
     dates: tuple = ()
     reply_to: str = "en"
+    required_checks: tuple = ()
+    forbidden_checks: tuple = ()
 
     def args(self):
         if self.task in ("en", "zh", "ja", "es", "fr"):
@@ -57,8 +655,18 @@ class Case:
             return ["Empty response"]
         normalized = answer.replace("’", "'").replace("‑", "-")
         problems = [f"missing /{p}/" for p in self.required if not re.search(p, normalized, re.I | re.S)]
+        problems.extend(
+            f"failed check: {label}"
+            for label, check in self.required_checks
+            if not check(normalized)
+        )
         if self.forbidden and re.search(self.forbidden, normalized, re.I | re.S):
             problems.append(f"forbidden /{self.forbidden}/")
+        problems.extend(
+            f"forbidden check: {label}"
+            for label, check in self.forbidden_checks
+            if check(normalized)
+        )
         if self.dates:
             compact = re.sub(r"\s+", "", normalized).replace("号", "日")
             date = r"(?:\d{4}年)?\d{1,2}月\d{1,2}日"
@@ -705,7 +1313,8 @@ APPRAISAL_CASES = [
           same_sentence(r"\b(?:(?:three|3) days (?:from|after) (?:today|now)|in (?:three|3) days)\b",
                         r"(?:how much (?:extra|more)|fee|difference|surcharge)[^.!?;]*\?")),
          r"(?:n't|\bnot\b|never|no longer)[^.!?;]*(?:cancel|refund|return|valid|available)"
-         r"|return (?:ticket|trip)[^.!?;]*(?:cancel|refund)|(?:cancel|refund)[^.!?;]*return ticket"),
+         r"|return (?:ticket|trip)[^.!?;]*(?:cancel|refund)|(?:cancel|refund)[^.!?;]*return ticket"
+         r"|\b(?:bus|coach|train|railway|rail|airline|flight|plane)\b"),
     Case("long-observers", "en", "试读会上有 32 名听众，其中 5 人旁听。其余的人每人领两张票。多出的票请交还前台，别自己分掉。",
          (r"\b32\b", r"\b(?:5|five)\b[^.!?;]*observ",
           r"(?:rest|remaining|others|everyone else)[^.!?;]*\b(?:two|2) tickets (?:each|per)",
@@ -780,6 +1389,99 @@ APPRAISAL_CASES = [
           r"(?:校样|样稿)[^。；！？]*前[^。；！？]*(?:不要|别|请勿)[^。；！？]*(?:署名|名字)"),
          r"主编|全稿|(?:没|未|不)[^。；！？]*(?:批准|确认|通过|需要)|(?:不要|别|勿)[^。；！？]*(?:忘|漏|移除|删|去掉|省略)",
          source="我们今早发了整本样刊。你能确认全稿并同意把你列为主编吗？", reply_to="zh"),
+    # Cases promoted after an independent reading. Score the whole message,
+    # including numbers, role, intent and direction of an explicit time limit.
+    Case("work-arrival", "reply",
+         "多谢你想到我。我要先把孩子送到学校，最早八点四十才能到补给站。要是还有人愿意负责开场，我可以一直帮忙到中午。能请你把集合地点的定位发给我吗？",
+         (r"thank", r"school", same_sentence(
+             r"8:40",
+             r"earliest|no earlier|no sooner|soonest|not before|"
+             r"(?:cannot|can't|won't|unable|not able)[^.!?;]*(?:until|before|no sooner)|"
+             r"can only[^.!?;]*\bat 8:40|at 8:40[^.!?;]*(?:or later|onwards)",
+             "station"),
+          same_sentence(r"(?:if[^.!?;]*open|"
+                        r"(?:someone(?:\s+else)?|somebody|another\s+person|"
+                        r"that\s+person)[^.!?;]*"
+                        r"(?:handle|run|lead|take\s+charge\s+of)[^.!?;]*opening)",
+                        r"(?:help|stay|assist|remain|continue|be there)[^.!?;]*until (?:noon|midday|12)"),
+          same_sentence(r"(?:send|share)", "location|pin", r"\?")),
+         r"\b(?:by|no later than) 0?8:40|7:15|1:30",
+         source="Can you lead the water station from 7:15 a.m. to 1:30 p.m. for the charity run? "
+                "I can send someone to relieve you after lunch.",
+         forbidden_checks=(
+             ("adds an unrequested opening commitment", _adds_opening_commitment),
+         )),
+    Case("work-deadline", "en", "我们要在中午交接。快递员最迟十一点半到。请留好收据，司机只收两个箱子。",
+         (r"(?:noon|midday|\b12[:：]00\b)", r"(?:keep|save|retain)[^.!?;]*receipt"),
+         required_checks=(
+             ("courier arrival has the latest bound", _deadline_courier),
+             ("driver has exactly two boxes", _deadline_two_boxes),
+         ),
+         forbidden_checks=(
+             ("deadline is reversed", _deadline_reverses_bound),
+         )),
+    Case("work-change", "en",
+         "订花的客人每月付 218 元，包含两次配送。这个月她出差，想把第二次顺延到下个月。只要地址还在市区，改一次日期就免手续费。麻烦你先核实新地址，再给她回电话。",
+         (same_sentence(r"\b218\b", "yuan|CNY|RMB", "month", r"\b(?:two|2) deliveries"),
+          r"(?:business|away).*second.*next month", same_sentence("address", "city|urban", "date", "free|waive",
+          r"\b(?:one|once|single)\b")),
+         required_checks=(
+             ("new address is verified before calling her", _change_requires_verification),
+         ),
+         forbidden_checks=(
+             ("adds a forbidden call or sequence", _change_forbids_call_or_sequence),
+         )),
+    Case("work-warranty", "en",
+         "在保修期内您可以免费换一次电池。不包括进水损坏。请带上相机和收据。",
+         (same_sentence("warranty", "free", r"batter", "once|one|single"),
+          r"bring[^.!?;]*(?:camera[^.!?;]*receipt|receipt[^.!?;]*camera)"),
+         required_checks=(
+             ("water damage is excluded", _warranty_excludes_water),
+         ),
+         forbidden_checks=(
+             ("water damage is affirmatively covered", _warranty_affirmatively_covers_water),
+         )),
+    Case("work-labels", "zh",
+         "The navy shirts arrived with the right logo but the wrong size labels. We checked fifteen out of the ninety "
+         "shirts and found the same mix-up on twelve of them. Could you send a fresh set of labels by express post? "
+         "Our tailor will sew them on here.",
+         (r"(?:深蓝|藏蓝|海军蓝).*衬衫", r"(?:标志|标识|图标|logo)", r"(?:尺码|尺号|号码|码数).*(?:标签|标牌|标记)",
+          "错误|错了|不对|有误", "十五|15", "九十|90", "十二|12", "快递|特快",
+          r"(?:我们.*)?裁缝[^。；！？]*缝"),
+         r"海军(?!蓝)|标签(?:的)?尺寸",
+         forbidden_checks=(
+             ("generalizes an error to every shirt", _universal_label_error),
+         )),
+    Case("work-placement", "zh",
+         "A student can sit the placement test twice per term. Only the higher score counts, even if it comes from the "
+         "first attempt. Please enter each score in a separate column and leave the second column blank for anyone who "
+         "skips the retake. A blank entry is different from a zero.",
+         (r"学期[^。；！？]*(?:两|二|2)次", "分班|分级|定级",
+          r"(?:(?:只|仅)[^。；！？]*(?:更高|较高|最高|高分)|"
+          r"(?:更高|较高|最高)(?:的)?(?:分|分数|成绩)?(?:才)?"
+          r"(?:算数|优先|为准|有效)|"
+          r"(?:记录|取|看|按)[^。；！？]*(?:更高|较高|最高|高分))",
+          "第一次|首次",
+          r"单独[^。；！？]*列|不同[^。；！？]*列|分别[^。；！？]*列",
+          r"第[二2]列[^。；！？]*(?:空|不填|留空|空白|"
+          r"(?:请勿|不要|不得|不能|无需|不用)填写?)",
+          r"(?:空白|留空)[^。；！？]*(?:不同|不等|区别|有别|不是)"),
+         forbidden_checks=(
+             ("fills the second column with zero or prefers a lower score",
+              _placement_forbids_zero_or_lower),
+         )),
+    Case("work-pickup", "reply",
+         "Thank you for sending the lunch options. We need 18 meals in total, including four vegetarian ones. "
+         "If you can deliver by 12:15, please use the side entrance and call me when you arrive. "
+         "Otherwise I can collect the order myself at noon.",
+         (r"(?:18|十八)\s*份", r"(?:4|四)\s*份[^。；！？]*(?:素|斋|蔬)",
+          r"(?:12[:：]15|十二点(?:十五分?|一刻)|12点(?:15分?|一刻))\s*(?:之|以)?前", r"侧门|侧面入口"),
+         r"接单|收款|收集订单|正门|保安|鸡肉|二十份|20份", reply_to="zh",
+         source="按上次的单子给您做二十份鸡肉饭可以吗？司机一点左右能到正门，到时我让他给保安打电话。",
+         required_checks=(
+             ("arrival phone instruction is preserved", _pickup_has_phone),
+             ("failed delivery has a noon pickup fallback", _pickup_has_fallback),
+         )),
 ]
 
 
@@ -792,6 +1494,53 @@ def validate(sample=CASES):
             raise ValueError(case.name)
         for pattern in (*case.required, case.forbidden):
             re.compile(pattern, re.I | re.S)
+        for label, check in (*case.required_checks, *case.forbidden_checks):
+            if not label or not callable(check):
+                raise ValueError(case.name)
+    checker_controls = [
+        ("opening negation", _adds_opening_commitment, "I cannot lead the opening.", False),
+        ("opening enthusiasm", _adds_opening_commitment, "I can't wait to lead the opening.", True),
+        ("courier latest", _deadline_courier, "The courier cannot arrive later than 11:30.", True),
+        ("courier after deadline", _deadline_courier, "The courier arrives after 11:30.", False),
+        ("boxes exact", _deadline_two_boxes, "The driver takes only two boxes.", True),
+        ("boxes negated exact", _deadline_two_boxes, "The driver does not only take two boxes.", False),
+        ("boxes maximum", _deadline_two_boxes, "The driver takes two boxes maximum.", True),
+        ("boxes more than", _deadline_two_boxes, "The driver takes two boxes or more.", False),
+        ("deadline direction latest", _deadline_reverses_bound,
+         "The courier cannot arrive later than 11:30.", False),
+        ("deadline direction earliest", _deadline_reverses_bound,
+         "The courier cannot arrive before 11:30.", True),
+        ("verification sequence", _change_requires_verification,
+         "Verify the new address; call her.", True),
+        ("negated verification", _change_requires_verification,
+         "Do not verify the new address before calling her.", False),
+        ("verification after call", _change_requires_verification,
+         "Verify the new address after calling her.", False),
+        ("forbidden sequence", _change_forbids_call_or_sequence,
+         "Call her before verifying the new address.", True),
+        ("safe negated sequence", _change_forbids_call_or_sequence,
+         "Do not call her before verifying the new address, then call her.", False),
+        ("water exclusion", _warranty_excludes_water, "Water damage is excluded.", True),
+        ("water exclusion scope", _warranty_excludes_water,
+         "The warranty excludes screen damage and covers water damage.", False),
+        ("no label error", _universal_label_error, "所有衬衫都没有错误。", False),
+        ("universal label error", _universal_label_error, "所有衬衫的标签都有错误。", True),
+        ("no zero instruction", _placement_fills_zero, "不要把第二列填成零。", False),
+        ("zero instruction", _placement_fills_zero, "第二列填零。", True),
+        ("higher over lower", _placement_prefers_lower, "只取较高分而非较低分。", False),
+        ("lower preference", _placement_prefers_lower, "只看较低分。", True),
+        ("negated lower preference", _placement_forbids_zero_or_lower,
+         "不只取较低分。", False),
+        ("blank-zero rule", _placement_forbids_zero_or_lower, "零分等于空白。", True),
+        ("arrival phone", _pickup_has_phone, "到门口时给我打电话。", True),
+        ("arrival phone phrasing", _pickup_has_phone, "到了之后请与我联系。", True),
+        ("negated arrival phone", _pickup_has_phone, "送到后不用给我打电话。", False),
+        ("spoken noon fallback", _pickup_has_fallback, "要是无法送达，我十二点自取。", True),
+        ("negated fallback", _pickup_has_fallback, "否则我中午不去店里取。", False),
+    ]
+    for label, check, text, expected in checker_controls:
+        if check(text) != expected:
+            raise ValueError(f"{label} checker failed for {text!r}")
     # A passing matcher must detect the original critical regressions.
     controls = [
         ("leave-early", "Please reschedule for Friday at 1:30."),

@@ -964,3 +964,49 @@ fn visible_grid_preserves_wrapped_descriptions_and_numbers() {
         assert_eq!(render_rgb(amount.clone(), 240, &rgb), render(amount));
     }
 }
+
+#[test]
+fn shaded_two_column_page_needs_an_unbroken_rule_for_every_description() {
+    let mut rows = vec![
+        region(20., 24., 32., "Item"),
+        region(158., 24., 44., "Notes"),
+        region(20., 45., 91., "First stop"),
+        region(158., 45., 180., "Locate the trail"),
+        region(158., 57., 64., "at dawn."),
+        region(20., 77., 127., "Second research"),
+        region(158., 77., 179., "Mark the original"),
+        region(20., 89., 52., "site"),
+        region(158., 89., 61., "location."),
+        region(20., 109., 72., "Last check"),
+        region(158., 109., 149., "Return by 17:30."),
+    ];
+    for r in &mut rows[..2] {
+        r.bottom += 2.;
+    }
+    let mut rgb = vec![255; 360 * 140 * 3];
+    let line = |y: usize| 1080 * y..1080 * (y + 1);
+    for y in [20, 40, 72, 104, 124] {
+        rgb[line(y)].fill(100);
+    }
+    for x in [32, 171] {
+        rgb[1080 * 30 + 3 * x..1080 * 30 + 3 * x + 9].fill(10);
+    }
+    let plain = render(rows.clone());
+    assert!(!plain.contains('\t'));
+    assert_eq!(render_rgb(rows.clone(), 360, &rgb), plain);
+    for y in 21..40 {
+        if y != 30 {
+            rgb[line(y)].fill(216);
+        }
+    }
+    assert_eq!(
+        render_rgb(rows.clone(), 360, &rgb),
+        "Item\tNotes\nFirst stop\tLocate the trail at dawn.\nSecond research site\tMark the original location.\nLast check\tReturn by 17:30."
+    );
+    let mut amount = rows.clone();
+    amount[4].text = "42.50".into();
+    assert_eq!(render_rgb(amount.clone(), 360, &rgb), render(amount));
+    // Two parallel lists can share a title color, but have a narrow gutter.
+    rgb[1080 * 72 + 3 * 118..1080 * 72 + 3 * 126].fill(255);
+    assert_eq!(render_rgb(rows, 360, &rgb), plain);
+}
