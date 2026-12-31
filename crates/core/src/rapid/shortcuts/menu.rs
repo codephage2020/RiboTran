@@ -3,7 +3,7 @@
 //! of aligned shortcuts, each with a matching label, before adding a key.
 use super::{AtomicBool, Mat, Ordering, RgbImage, RustO, TextResult, geometry, imageops};
 
-struct Candidate {
+pub(super) struct Candidate {
     index: usize,
     y: i32,
     h: i32,
@@ -13,8 +13,8 @@ struct Candidate {
     key: Option<geometry::Rect>,
 }
 
-fn scan(image: &RgbImage, items: &[TextResult], cancel: &AtomicBool) -> Vec<Candidate> {
-    let mut budget = 1_800_000;
+pub(super) fn scan(image: &RgbImage, items: &[TextResult], cancel: &AtomicBool) -> Vec<Candidate> {
+    let mut budget = 4_000_000;
     let mut pixels = 2_400_000u32;
     let x = image.width() / 2;
     let mut found = Vec::new();

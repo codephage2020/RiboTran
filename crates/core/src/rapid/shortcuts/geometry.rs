@@ -382,9 +382,16 @@ impl Line {
             let hollow = component.len() * 100 < area * 55;
             let horizontal_rule = w * 100 >= self.height * 80 && h <= 5;
             let vertical_rule = h * 100 >= self.height * 55 && w <= 5;
-            let key_frame = w * 100 >= self.height * 110 && h * 100 >= self.height * 45 && hollow;
+            let wide_frame = w * 100 >= self.height * 110 && h * 100 >= self.height * 45 && hollow;
+            // Some decorative frames omit the bottom edge and span only
+            // 80–109% of the crop width. Keep this narrower rule sparse so
+            // hollow keyboard glyphs such as a wide backspace survive.
+            let narrow_frame = w * 100 >= self.height * 80
+                && w * 100 < self.height * 110
+                && h * 100 >= self.height * 45
+                && component.len() * 100 < area * 20;
             let edge_fragment = bottom * 4 <= self.height || top * 4 >= self.height * 3;
-            if horizontal_rule || vertical_rule || key_frame || edge_fragment {
+            if horizontal_rule || vertical_rule || wide_frame || narrow_frame || edge_fragment {
                 let (pad_x, pad_y) = if vertical_rule {
                     (6, 2)
                 } else if horizontal_rule {

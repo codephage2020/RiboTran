@@ -617,6 +617,38 @@ fn outline_key(image: &mut RgbImage, left: u32, width: u32, ink: Rgb<u8>) {
 }
 
 #[test]
+fn narrow_standalone_arrow_is_read_inside_its_keycap_frame() {
+    let mut image = RgbImage::from_pixel(30, 24, Rgb([0; 3]));
+    for y in 3..=20 {
+        for x in 3..=26 {
+            if y == 3 || y == 20 || x == 3 || x == 26 {
+                image.put_pixel(x, y, Rgb([255; 3]));
+            }
+        }
+    }
+    for (x0, y0, x1, y1) in [
+        (0.96, 0.5, 0.07, 0.5),
+        (0.41, 0.12, 0.07, 0.5),
+        (0.41, 0.88, 0.07, 0.5),
+    ] {
+        ink_segment(
+            &mut image,
+            (9. + x0 * 12., 7. + y0 * 10.),
+            (9. + x1 * 12., 7. + y1 * 10.),
+            Rgb([255; 3]),
+        );
+    }
+
+    let (marks, key) =
+        geometry::keycap(&image, &mut 500_000).expect("the framed left arrow should be recognized");
+    assert_eq!(
+        marks.iter().map(|mark| mark.symbol).collect::<String>(),
+        "←"
+    );
+    assert!(key.is_none());
+}
+
+#[test]
 fn shift_like_letters_inside_word_keys_stay_in_the_key() {
     let mut shift = RgbImage::from_pixel(30, 24, Rgb([0; 3]));
     paint_shift(&mut shift, 3, 6, 12, Rgb([255; 3]));
@@ -640,6 +672,52 @@ fn shift_like_letters_inside_word_keys_stay_in_the_key() {
     );
     let key = key.unwrap();
     assert_eq!((key.x, key.y, key.w, key.h), (14, 6, 30, 12));
+}
+
+fn menu_item(top: f32) -> TextResult {
+    TextResult {
+        text: "Menu command".to_owned(),
+        score: 0.99,
+        box_points: [(50., top), (160., top), (160., top + 35.), (50., top + 35.)],
+        frame: rusto::Frame {
+            width: 110.,
+            height: 35.,
+            top,
+            left: 50.,
+        },
+    }
+}
+
+#[test]
+fn shared_scan_budget_reaches_the_end_of_a_long_shortcut_column() {
+    const ROWS: usize = 23;
+    let row_gap = 90;
+    let mut image = RgbImage::from_pixel(1240, ROWS as u32 * row_gap + 60, Rgb([0; 3]));
+    let mut items = Vec::new();
+    for row in 0..ROWS {
+        let top = row as u32 * row_gap + 20;
+        items.push(menu_item(top as f32));
+        for y in top + 6..=top + 27 {
+            for x in 640..=720 {
+                if y == top + 6 || y == top + 27 || x == 640 || x == 720 {
+                    image.put_pixel(x, y, Rgb([210; 3]));
+                }
+            }
+        }
+        paint_pattern(&mut image, 650, top + 12, &COMMAND, Rgb([255; 3]));
+        paint_pattern(&mut image, 666, top + 12, &COMMAND, Rgb([255; 3]));
+        paint_shift(&mut image, 683, top + 12, 12, Rgb([255; 3]));
+        for y in top + 12..=top + 22 {
+            for x in 702..=708 {
+                if y == top + 12 || y == top + 22 || x == 702 {
+                    image.put_pixel(x, y, Rgb([255; 3]));
+                }
+            }
+        }
+    }
+
+    let rows = menu::scan(&image, &items, &AtomicBool::new(false));
+    assert_eq!(rows.len(), ROWS);
 }
 
 fn paint_panel(image: &mut RgbImage, left: u32, top: u32, width: u32, height: u32) {
