@@ -12,6 +12,9 @@ use image::{RgbImage, imageops};
 use rusto::{DetectTextResult, RustO, TextResult, image_impl::Mat};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const SYMBOLS: &str = "⌘⇧⌥⌫⌦↑↓←→↵";
+
+#[derive(Clone)]
 struct Mark {
     x: usize,
     y: usize,
@@ -84,7 +87,7 @@ pub(super) fn refine(
             || item.text.is_empty()
             || item.text.len() > 512
             || w > 52 * h
-            || item.text.contains(['⌘', '⇧', '⌥', '⌫'])
+            || item.text.contains(|c| SYMBOLS.contains(c))
         {
             continue;
         }
@@ -189,7 +192,10 @@ fn combine(
                 {
                     paths[i + 2] = Some(prefix.clone() + gaps[i + 2]);
                 }
-                if old.get(i).is_some_and(|c| c.is_alphanumeric() || *c == '↑') {
+                if old
+                    .get(i)
+                    .is_some_and(|c| c.is_alphanumeric() || SYMBOLS.contains(*c))
+                {
                     paths[i + 1] = Some(prefix.clone() + gaps[i + 1]);
                 }
                 paths[i] = Some(prefix);

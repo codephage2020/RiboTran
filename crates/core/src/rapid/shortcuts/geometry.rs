@@ -38,7 +38,23 @@ enum Shape {
         tip: f32,
         cross: f32,
         weight: f32,
+        forward: bool,
     },
+    Arrow {
+        direction: Direction,
+        weight: f32,
+    },
+    Return {
+        weight: f32,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Right,
+    Left,
+    Down,
+    Up,
 }
 
 impl Shape {
@@ -79,12 +95,36 @@ impl Shape {
                 tip: p,
                 cross: k,
                 weight: r,
+                forward,
             } => {
+                let x = if forward { 1. - x } else { x };
                 dist((x, b), (r, 0.5, p, r))
                     .min(dist((x, b), (p, r, 1. - r, r)))
                     .min(dist((x, b), (1. - r, r, 1. - r, 0.5)))
                     .min(dist((x, b), (0.47, k, 0.62, 0.5)))
                     .min(dist((x, b), (0.62, 0.5, 0.77, k)))
+                    - r
+            }
+            Self::Arrow {
+                direction,
+                weight: r,
+            } => {
+                let (x, y) = match direction {
+                    Direction::Right => (x, y),
+                    Direction::Left => (1. - x, y),
+                    Direction::Down => (y, x),
+                    Direction::Up => (1. - y, x),
+                };
+                dist((x, y), (0.04, 0.5, 0.93, 0.5))
+                    .min(dist((x, y), (0.59, 0.12, 0.93, 0.5)))
+                    .min(dist((x, y), (0.59, 0.88, 0.93, 0.5)))
+                    - r
+            }
+            Self::Return { weight: r } => {
+                dist((x, y), (0.88, 0.12, 0.88, 0.66))
+                    .min(dist((x, y), (0.88, 0.66, 0.10, 0.66)))
+                    .min(dist((x, y), (0.10, 0.66, 0.37, 0.42)))
+                    .min(dist((x, y), (0.10, 0.66, 0.37, 0.90)))
                     - r
             }
         }
@@ -128,18 +168,58 @@ const DELETE: &[Shape] = &[
         tip: 0.30,
         cross: 0.3,
         weight: 0.08,
+        forward: false,
     },
     Shape::Delete {
         tip: 0.355,
         cross: 0.3,
         weight: 0.046,
+        forward: false,
     },
     Shape::Delete {
         tip: 0.35,
         cross: 0.18,
         weight: 0.084,
+        forward: false,
     },
 ];
+const FORWARD_DELETE: &[Shape] = &[
+    Shape::Delete {
+        tip: 0.30,
+        cross: 0.3,
+        weight: 0.08,
+        forward: true,
+    },
+    Shape::Delete {
+        tip: 0.355,
+        cross: 0.3,
+        weight: 0.046,
+        forward: true,
+    },
+    Shape::Delete {
+        tip: 0.35,
+        cross: 0.18,
+        weight: 0.084,
+        forward: true,
+    },
+];
+const RETURN: &[Shape] = &[
+    Shape::Return { weight: 0.085 },
+    Shape::Return { weight: 0.052 },
+];
+
+fn arrows(direction: Direction) -> [Shape; 2] {
+    [
+        Shape::Arrow {
+            direction,
+            weight: 0.085,
+        },
+        Shape::Arrow {
+            direction,
+            weight: 0.052,
+        },
+    ]
+}
 
 struct Line {
     ink: Vec<u8>,
@@ -203,42 +283,8 @@ impl Line {
         if thin { self.faint } else { self.threshold }
     }
 
-    // A regular pass can stop at one clear modifier and a key while a paler
-    // modifier earlier in the same column remains below its threshold.
-    fn faint_outside(&self, marks: &[Mark], key: Option<Rect>) -> bool {
-        let end = key
-            .map(|k| k.x)
-            .or_else(|| marks.last().map(|m| m.x + m.w + self.height * 2))
-            .unwrap_or(self.width)
-            .min(self.width);
-        if end < 4 {
-            return false;
-        }
-        let mut columns = vec![false; end];
-        for row in self.ink.chunks_exact(self.width) {
-            for (column, &value) in columns.iter_mut().zip(&row[..end]) {
-                *column |= value > self.faint;
-            }
-        }
-        for mark in marks {
-            let left = mark.x.min(end);
-            let right = (mark.x + mark.w).min(end);
-            if left < right {
-                columns[left..right].fill(false);
-            }
-        }
-        let mut run = 0;
-        for column in columns {
-            run = if column { run + 1 } else { 0 };
-            if run >= 4 {
-                return true;
-            }
-        }
-        false
-    }
-
     // A line frame may include thin rules at its edges.
-    fn bounds(&self, l: usize, r: usize, thin: bool) -> Option<Rect> {
+    fn bounds(&self, l: usize, r: usize, thin: bool, min_height: usize) -> Option<Rect> {
         // Small modifiers can be much paler than a neighbouring key.
         // Keep their antialiased edges out of the vertical extent.
         let threshold = if thin && r - l <= 16 {
@@ -252,7 +298,6 @@ impl Line {
         } else {
             self.column_threshold(thin)
         };
-        let min_height = if thin { 12 } else { 19 };
         let mut top = self.height;
         let mut bottom = 0;
         for (y, row) in self.ink.chunks_exact(self.width).enumerate() {
@@ -334,6 +379,41 @@ impl Line {
         }
         false
     }
+
+    fn best(&self, b: Rect, symbol: Shape, budget: &mut usize) -> f32 {
+        let work = if b.h.min(b.w) >= 24 {
+            b.w.div_ceil(2) * b.h.div_ceil(2)
+        } else {
+            b.w * b.h
+        };
+        if *budget < work {
+            *budget = 0;
+            return 0.;
+        }
+        *budget -= work;
+        let mut best = self.correlation(b, symbol, 0., 0.);
+        for dx in [-0.42, 0., 0.42] {
+            for dy in [-0.42, 0., 0.42] {
+                if dx == 0. && dy == 0. {
+                    continue;
+                }
+                if *budget < work {
+                    *budget = 0;
+                    return best;
+                }
+                *budget -= work;
+                best = best.max(self.correlation(b, symbol, dx, dy));
+            }
+        }
+        best
+    }
+
+    fn shape_score(&self, b: Rect, shapes: &[Shape], budget: &mut usize) -> f32 {
+        shapes
+            .iter()
+            .map(|&shape| self.best(b, shape, budget))
+            .fold(0., f32::max)
+    }
 }
 
 pub(super) fn detect(im: &RgbImage, budget: &mut usize) -> Vec<Mark> {
@@ -345,15 +425,22 @@ pub(super) fn detect(im: &RgbImage, budget: &mut usize) -> Vec<Mark> {
 
 impl Line {
     fn marks(&self, budget: &mut usize, thin: bool) -> Vec<Mark> {
+        self.marks_split(budget, thin, false).0
+    }
+
+    fn marks_split(&self, budget: &mut usize, thin: bool, keycap: bool) -> (Vec<Mark>, Vec<Mark>) {
         let line = self;
         let threshold = self.column_threshold(thin);
+        let strict_height = if thin { 12 } else { 19 };
+        let candidate_height = if keycap { 12 } else { strict_height };
         let mut columns = vec![false; line.width];
         for row in line.ink.chunks_exact(line.width) {
             for (col, &v) in columns.iter_mut().zip(row) {
                 *col |= v > threshold;
             }
         }
-        let mut out = vec![];
+        let mut strict = vec![];
+        let mut extra = vec![];
         let mut r = 0;
         while r < line.width {
             if !columns[r] {
@@ -367,7 +454,7 @@ impl Line {
             if r - l < 4 || r - l > line.height || *budget == 0 {
                 continue;
             }
-            let Some(mut b) = line.bounds(l, r, thin) else {
+            let Some(mut b) = line.bounds(l, r, thin, candidate_height) else {
                 continue;
             };
             let mut ratio = b.w as f32 / b.h as f32;
@@ -376,7 +463,7 @@ impl Line {
             if (1.24..1.92).contains(&ratio)
                 && b.w >= 12
                 && b.h * 100 < line.height * 62
-                && let Some(half) = line.bounds(l, l + b.w.div_ceil(2), thin)
+                && let Some(half) = line.bounds(l, l + b.w.div_ceil(2), thin, candidate_height)
                 && (0.82..=1.22).contains(&(half.w as f32 / half.h as f32))
                 && line.matches(half, COMMAND, 0.72, budget)
             {
@@ -384,82 +471,268 @@ impl Line {
                 ratio = 1.;
                 touching = true;
             }
-            let symbol = if touching
-                || (0.83..=1.22).contains(&ratio)
-                    && (line.matches(b, COMMAND, 0.72, budget)
-                        || b.h >= 10 && line.matches(b, BROAD, 0.73, budget))
-            {
-                '⌘'
-            } else if (0.88..=1.86).contains(&ratio)
-                && OPTION.iter().any(|&s| line.matches(b, s, 0.75, budget))
-            {
-                '⌥'
-            } else if (0.48..=1.32).contains(&ratio)
-                && SHIFT.iter().any(|&s| line.matches(b, s, 0.79, budget))
-            {
-                '⇧'
-            } else if (1.18..=1.77).contains(&ratio)
-                && DELETE.iter().any(|&s| line.matches(b, s, 0.79, budget))
-            {
-                '⌫'
+            let is_strict = b.h * 100 >= line.height * strict_height;
+            let symbol = if keycap {
+                line.keycap_symbol(b, ratio, budget)
             } else {
+                if touching
+                    || (0.83..=1.22).contains(&ratio)
+                        && (line.matches(b, COMMAND, 0.72, budget)
+                            || b.h >= 10 && line.matches(b, BROAD, 0.73, budget))
+                {
+                    Some('⌘')
+                } else if (0.88..=1.86).contains(&ratio)
+                    && OPTION.iter().any(|&s| line.matches(b, s, 0.75, budget))
+                {
+                    Some('⌥')
+                } else if (0.48..=1.32).contains(&ratio)
+                    && SHIFT.iter().any(|&s| line.matches(b, s, 0.79, budget))
+                {
+                    Some('⇧')
+                } else if (1.18..=1.77).contains(&ratio)
+                    && DELETE.iter().any(|&s| line.matches(b, s, 0.79, budget))
+                {
+                    Some('⌫')
+                } else {
+                    None
+                }
+            };
+            let Some(symbol) = symbol else {
                 continue;
             };
-            out.push(Mark {
+            let mark = Mark {
                 x: b.x,
                 y: b.y,
                 w: b.w,
                 h: b.h,
                 symbol,
                 touching,
-            });
+            };
+            if is_strict {
+                strict.push(mark);
+            } else {
+                extra.push(mark);
+            }
         }
-        out
+        (strict, extra)
+    }
+
+    fn keycap_symbol(&self, b: Rect, ratio: f32, budget: &mut usize) -> Option<char> {
+        let mut best = None::<(char, f32)>;
+        let mut consider = |symbol: char, score: f32, threshold: f32| {
+            if score >= threshold && best.is_none_or(|(_, old)| score > old) {
+                best = Some((symbol, score));
+            }
+        };
+        if (0.83..=1.22).contains(&ratio) {
+            let score = self
+                .best(b, COMMAND, budget)
+                .max(self.best(b, BROAD, budget));
+            consider('⌘', score, 0.64);
+        }
+        if (0.70..=2.60).contains(&ratio) {
+            consider('⌥', self.shape_score(b, OPTION, budget), 0.60);
+        }
+        if (0.48..=1.32).contains(&ratio) {
+            consider('⇧', self.shape_score(b, SHIFT, budget), 0.55);
+        }
+        if (1.08..=1.92).contains(&ratio) {
+            let back = self.shape_score(b, DELETE, budget);
+            let forward = self.shape_score(b, FORWARD_DELETE, budget);
+            if (back - forward).abs() >= 0.025 {
+                if back > forward {
+                    consider('⌫', back, 0.45);
+                } else {
+                    consider('⌦', forward, 0.45);
+                }
+            }
+        }
+        best.map(|(symbol, _)| symbol)
+    }
+
+    fn key_shape(&self, b: Rect, budget: &mut usize) -> Option<char> {
+        // Compare arrow shapes before returning a combined glyph box as an
+        // arrow. A standalone arrow has no dark key letter beside it; a thin
+        // outlined Shift in front of a key does.
+        let ratio = b.w as f32 / b.h as f32;
+        if (0.55..=1.50).contains(&ratio) {
+            let mut arrow = None::<(char, f32)>;
+            for (symbol, direction) in [
+                ('→', Direction::Right),
+                ('←', Direction::Left),
+                ('↓', Direction::Down),
+                ('↑', Direction::Up),
+            ] {
+                let score = self.shape_score(b, &arrows(direction), budget);
+                if arrow.is_none_or(|(_, old)| score > old) {
+                    arrow = Some((symbol, score));
+                }
+            }
+            if let Some((symbol, score)) = arrow {
+                if score >= 0.68 {
+                    return Some(symbol);
+                }
+                // The box spans two glyphs. Look for a separate dark cluster on
+                // its right; an outlined Shift plus a key has one.
+                let mut dark_columns = vec![false; b.w];
+                let mut dark_rows = 0;
+                for y in b.y..b.y + b.h {
+                    let row = &self.ink[y * self.width + b.x..y * self.width + b.x + b.w];
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > self.threshold {
+                            dark_columns[i] = true;
+                            dark_rows += 1;
+                        }
+                    }
+                }
+                if dark_rows * 100 < b.w * b.h * 5 {
+                    return Some(symbol);
+                }
+                let mut split = None;
+                let mut r = 0;
+                while r < b.w {
+                    if !dark_columns[r] {
+                        r += 1;
+                        continue;
+                    }
+                    let l = r;
+                    while r < b.w && dark_columns[r] {
+                        r += 1;
+                    }
+                    let mut top = b.h;
+                    let mut bottom = 0;
+                    for y in b.y..b.y + b.h {
+                        if self.ink[y * self.width + b.x + l..y * self.width + b.x + r]
+                            .iter()
+                            .any(|&v| v > self.threshold)
+                        {
+                            top = top.min(y - b.y);
+                            bottom = (y - b.y + 1).max(bottom);
+                        }
+                    }
+                    if bottom.saturating_sub(top) * 100 >= b.h * 40 && bottom < b.h - 3 {
+                        split = Some(l);
+                    }
+                    if split.is_some() {
+                        break;
+                    }
+                }
+                if score >= 0.50 && split.is_some() {
+                    return None;
+                }
+            }
+        }
+        if (1.0..=1.80).contains(&ratio) {
+            let score = self.shape_score(b, RETURN, budget);
+            if score >= 0.52 {
+                return Some('↵');
+            }
+        }
+        None
     }
 }
 
 /// A shortcut column has no other ink before or between the modifiers.
 /// Return the remaining, unlabelled key for an independent read.
 pub(super) fn keycap(image: &RgbImage, budget: &mut usize) -> Option<(Vec<Mark>, Option<Rect>)> {
-    let line = Line::new(image, true)?;
-    let Some((marks, key)) = read_keycap(&line, budget, false) else {
-        return (*budget > 0)
-            .then(|| read_keycap(&line, budget, true))
-            .flatten();
-    };
-    // Keep the first complete read unless lower-contrast ink reveals
-    // additional modifiers before the key. Use the same shared budget.
-    if marks.len() < 4
-        && *budget > 0
-        && line.faint_outside(&marks, key)
-        && let Some(thin) = read_keycap(&line, budget, true)
-        && thin.0.len() > marks.len()
-    {
-        return Some(thin);
+    if *budget == 0 {
+        return None;
     }
-    Some((marks, key))
+    let line = Line::new(image, true)?;
+    let (strict, extra) = line.marks_split(budget, false, true);
+    let mut candidates = strict;
+    candidates.extend(extra);
+    candidates.sort_by_key(|m| m.x);
+    let mut chosen = read_keycap(&line, &candidates, false);
+    if *budget > 0 {
+        let (mut thin, extra) = line.marks_split(budget, true, true);
+        thin.extend(extra);
+        thin.sort_by_key(|m| m.x);
+        if !thin.is_empty() {
+            chosen = prefer(chosen, read_keycap(&line, &thin, true));
+        }
+    }
+    let (mut marks, mut key) = chosen?;
+    if let Some(b) = key
+        && let Some(symbol) = line.key_shape(b, budget)
+    {
+        marks.push(Mark {
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            symbol,
+            touching: false,
+        });
+        key = None;
+    }
+    (!marks.is_empty() || key.is_some()).then_some((marks, key))
 }
 
-fn read_keycap(line: &Line, budget: &mut usize, thin: bool) -> Option<(Vec<Mark>, Option<Rect>)> {
-    let threshold = line.column_threshold(thin);
-    let marks = line.marks(budget, thin);
-    if !(1..=4).contains(&marks.len())
-        || marks
-            .iter()
-            .any(|m| m.touching || 2 * (2 * m.y + m.h).abs_diff(line.height) > line.height)
+pub(super) fn prefer(
+    old: Option<(Vec<Mark>, Option<Rect>)>,
+    new: Option<(Vec<Mark>, Option<Rect>)>,
+) -> Option<(Vec<Mark>, Option<Rect>)> {
+    let Some((new_marks, new_key)) = new else {
+        return old;
+    };
+    let Some((old_marks, old_key)) = old else {
+        return Some((new_marks, new_key));
+    };
+    if new_marks.len() > old_marks.len()
+        && supports(&old_marks, &new_marks)
+        && right_edge(&new_marks, new_key) == right_edge(&old_marks, old_key)
     {
+        Some((new_marks, new_key))
+    } else {
+        Some((old_marks, old_key))
+    }
+}
+
+fn supports(strong: &[Mark], thin: &[Mark]) -> bool {
+    strong.iter().all(|mark| {
+        thin.iter().any(|candidate| {
+            candidate.symbol == mark.symbol
+                && candidate.x < mark.x + mark.w
+                && mark.x < candidate.x + candidate.w
+        })
+    })
+}
+
+fn right_edge(marks: &[Mark], key: Option<Rect>) -> usize {
+    key.map_or_else(
+        || marks.last().map_or(0, |mark| mark.x + mark.w),
+        |key| key.x + key.w,
+    )
+}
+
+fn read_keycap(line: &Line, proposed: &[Mark], thin: bool) -> Option<(Vec<Mark>, Option<Rect>)> {
+    let threshold = line.column_threshold(thin);
+    // Read the modifiers as a prefix: no other ink may sit before or
+    // between them. A letter inside a word key can correlate with a
+    // modifier stroke, so stop at the first break and keep the rest as key.
+    let mut marks = Vec::new();
+    let had = !proposed.is_empty();
+    let mut end = 0;
+    for mark in proposed.iter().cloned() {
+        if mark.touching
+            || 2 * (2 * mark.y + mark.h).abs_diff(line.height) > line.height
+            || line
+                .ink
+                .chunks_exact(line.width)
+                .any(|row| row[end..mark.x].iter().any(|&z| z > threshold))
+        {
+            break;
+        }
+        end = mark.x + mark.w;
+        marks.push(mark);
+    }
+    if marks.len() > 4 || had && marks.is_empty() {
         return None;
     }
     let mut last = 0;
     let mut start = line.width;
     for row in line.ink.chunks_exact(line.width) {
-        let mut end = 0;
-        for m in &marks {
-            if row[end..m.x].iter().any(|&z| z > threshold) {
-                return None;
-            }
-            end = m.x + m.w;
-        }
         for (i, &v) in row.iter().enumerate().skip(end) {
             if v > threshold {
                 start = start.min(i);
@@ -467,19 +740,26 @@ fn read_keycap(line: &Line, budget: &mut usize, thin: bool) -> Option<(Vec<Mark>
             }
         }
     }
-    let m = marks.last()?;
     let key = if last > 0 {
-        let b = line.bounds(start, last, thin)?;
-        if start - m.x - m.w > line.height * 2 || b.h < 8 || b.w > line.height * 4 || b.w * 4 < b.h
-        {
+        let b = line.bounds(start, last, thin, if thin { 12 } else { 19 })?;
+        // Without a modifier this must be one compact key shape (arrow or
+        // Return). Two unrelated ink islands can share one bounding box.
+        if marks.is_empty() && b.w > b.h * 2 {
+            return None;
+        }
+        let gap = marks.last().map_or(0, |m| start.saturating_sub(m.x + m.w));
+        if gap > line.height * 2 || b.h < 8 || b.w > line.height * 4 || b.w * 4 < b.h {
             return None;
         }
         Some(b)
     } else {
-        if m.symbol != '⌫' {
+        if marks.last().is_none_or(|m| !matches!(m.symbol, '⌫' | '⌦')) {
             return None;
         }
         None
     };
+    if marks.is_empty() && key.is_none() {
+        return None;
+    }
     Some((marks, key))
 }

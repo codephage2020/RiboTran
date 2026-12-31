@@ -158,3 +158,441 @@ fn mixed_contrast_modifiers_keep_the_fainter_symbol() {
         assert_eq!((key.unwrap().x, key.unwrap().y), (36, 6));
     }
 }
+
+#[test]
+fn key_labels_keep_only_keyboard_syntax() {
+    for (text, expected) in [
+        ("a", "A"),
+        ("Z", "Z"),
+        ("7", "7"),
+        ("f12", "F12"),
+        ("F24", "F24"),
+        ("↑", "↑"),
+        ("↓", "↓"),
+        ("←", "←"),
+        ("→", "→"),
+        ("↵", "↵"),
+        ("⌫", "⌫"),
+        ("⌦", "⌦"),
+        ("enter", "Enter"),
+        ("RETURN", "Return"),
+        ("space", "Space"),
+        ("Esc", "Esc"),
+        ("tab", "Tab"),
+        ("delete", "Delete"),
+    ] {
+        assert_eq!(menu::key_text(text).as_deref(), Some(expected), "{text}");
+    }
+    for text in [
+        "",
+        "!",
+        "Command",
+        "Shift",
+        "Return key",
+        "A/B",
+        "↩",
+        "⌃Z",
+        "abc",
+        "KEY",
+        "123",
+        "OK",
+        "F0",
+        "F25",
+        "F100",
+        "F1x",
+        "f1 ",
+    ] {
+        assert!(menu::key_text(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn labels_accept_one_edit_and_require_two_high_confidence_votes() {
+    for (old, new) in [
+        ("隐藏参考线", "隐藏参考线线"),
+        ("隐藏参考线线", "隐藏参考线"),
+        ("隐藏参考线", "隐藏参线"),
+        ("Save draft", "Save-draft"),
+    ] {
+        assert!(menu::close_label(old, new), "{old} -> {new}");
+    }
+    for (old, new) in [
+        ("隐藏参考线", "隐藏考试线"),
+        ("abcd", "abxyd"),
+        ("ab", "ba"),
+        ("Save draft", "Savedraft!"),
+    ] {
+        assert!(!menu::close_label(old, new), "{old} -> {new}");
+    }
+
+    let agreeing = [
+        ("隐藏参考线".to_owned(), 0.97),
+        ("隐藏参考线".to_owned(), 0.96),
+    ];
+    assert_eq!(menu::accepted_label(&agreeing), Some("隐藏参考线"));
+    for votes in [
+        vec![
+            ("隐藏参考线".to_owned(), 0.94),
+            ("隐藏参考线".to_owned(), 0.93),
+        ],
+        vec![
+            ("隐藏参考线".to_owned(), 0.99),
+            ("隐藏参考".to_owned(), 0.98),
+        ],
+    ] {
+        assert!(menu::accepted_label(&votes).is_none());
+    }
+
+    let mut reads = 3;
+    for remaining in [2, 1, 0] {
+        assert!(menu::take_read(&mut reads));
+        assert_eq!(reads, remaining);
+    }
+    assert!(!menu::take_read(&mut reads));
+    assert_eq!(reads, 0);
+}
+
+fn rect(x: usize) -> geometry::Rect {
+    geometry::Rect {
+        x,
+        y: 0,
+        w: 10,
+        h: 10,
+    }
+}
+
+#[test]
+fn thin_pass_only_adds_supported_modifiers_with_the_same_key_edge() {
+    let symbol = |x, symbol| Mark {
+        x,
+        y: 0,
+        w: 10,
+        h: 10,
+        symbol,
+        touching: false,
+    };
+    let old = (vec![symbol(4, '⌘'), symbol(26, '⇧')], Some(rect(40)));
+    let extended = (
+        vec![symbol(4, '⌘'), symbol(16, '⌥'), symbol(26, '⇧')],
+        Some(rect(40)),
+    );
+    let chosen = geometry::prefer(Some(old.clone()), Some(extended.clone())).unwrap();
+    assert_eq!(
+        chosen.0.iter().map(|mark| mark.symbol).collect::<String>(),
+        "⌘⌥⇧"
+    );
+
+    // A shorter read, a missing old mark, or a moved key must not replace
+    // the strict pass.
+    let fewer = (vec![symbol(4, '⌘')], Some(rect(40)));
+    let unsupported = (
+        vec![symbol(4, '⌘'), symbol(16, '⌥'), symbol(38, '⇧')],
+        Some(rect(40)),
+    );
+    let moved = (
+        vec![symbol(4, '⌘'), symbol(16, '⌥'), symbol(26, '⇧')],
+        Some(rect(44)),
+    );
+    assert_eq!(
+        geometry::prefer(Some(old.clone()), Some(fewer))
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    assert_eq!(
+        geometry::prefer(Some(old.clone()), Some(unsupported))
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    assert_eq!(
+        geometry::prefer(Some(old.clone()), Some(moved))
+            .unwrap()
+            .1
+            .unwrap()
+            .x,
+        40
+    );
+    assert_eq!(
+        geometry::prefer(None, Some(extended.clone()))
+            .unwrap()
+            .0
+            .len(),
+        3
+    );
+    assert_eq!(geometry::prefer(Some(old), None).unwrap().0.len(), 2);
+}
+
+fn ink_segment(image: &mut RgbImage, (x0, y0): (f32, f32), (x1, y1): (f32, f32), ink: Rgb<u8>) {
+    let left = x0.min(x1).floor() as i32 - 1;
+    let right = x0.max(x1).ceil() as i32 + 1;
+    let top = y0.min(y1).floor() as i32 - 1;
+    let bottom = y0.max(y1).ceil() as i32 + 1;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    for y in top.max(0)..=bottom.min(image.height() as i32 - 1) {
+        for x in left.max(0)..=right.min(image.width() as i32 - 1) {
+            let t =
+                (((x as f32 - x0) * dx + (y as f32 - y0) * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
+            let distance =
+                ((x as f32 - x0 - dx * t).powi(2) + (y as f32 - y0 - dy * t).powi(2)).sqrt();
+            if distance <= 1.0 {
+                image.put_pixel(x as u32, y as u32, ink);
+            }
+        }
+    }
+}
+
+fn icon(segments: &[(f32, f32, f32, f32)]) -> RgbImage {
+    icon_sized(segments, 14, 14, 22)
+}
+
+fn icon_sized(segments: &[(f32, f32, f32, f32)], width: u32, height: u32, canvas: u32) -> RgbImage {
+    let mut image = RgbImage::from_pixel(canvas, 24, Rgb([255; 3]));
+    for &(x0, y0, x1, y1) in segments {
+        ink_segment(
+            &mut image,
+            (2. + x0 * width as f32, 3. + y0 * height as f32),
+            (2. + x1 * width as f32, 3. + y1 * height as f32),
+            Rgb([0; 3]),
+        );
+    }
+    image
+}
+
+#[test]
+fn arrows_and_return_are_distinct_standalone_keys() {
+    let arrows = vec![
+        (
+            '→',
+            vec![
+                (0.04, 0.5, 0.93, 0.5),
+                (0.59, 0.12, 0.93, 0.5),
+                (0.59, 0.88, 0.93, 0.5),
+            ],
+        ),
+        (
+            '←',
+            vec![
+                (0.96, 0.5, 0.07, 0.5),
+                (0.41, 0.12, 0.07, 0.5),
+                (0.41, 0.88, 0.07, 0.5),
+            ],
+        ),
+        (
+            '↓',
+            vec![
+                (0.5, 0.04, 0.5, 0.93),
+                (0.12, 0.59, 0.5, 0.93),
+                (0.88, 0.59, 0.5, 0.93),
+            ],
+        ),
+        (
+            '↑',
+            vec![
+                (0.5, 0.96, 0.5, 0.07),
+                (0.12, 0.41, 0.5, 0.07),
+                (0.88, 0.41, 0.5, 0.07),
+            ],
+        ),
+        (
+            '↵',
+            vec![
+                (0.88, 0.12, 0.88, 0.66),
+                (0.88, 0.66, 0.10, 0.66),
+                (0.10, 0.66, 0.37, 0.42),
+                (0.10, 0.66, 0.37, 0.90),
+            ],
+        ),
+    ];
+    for (expected, segments) in arrows {
+        let image = icon(&segments);
+        let (marks, key) = geometry::keycap(&image, &mut 500_000)
+            .unwrap_or_else(|| panic!("{expected} was not recognized"));
+        assert_eq!(
+            marks.iter().map(|mark| mark.symbol).collect::<String>(),
+            expected.to_string()
+        );
+        assert!(key.is_none(), "{expected}");
+    }
+}
+
+fn draw_icon(image: &mut RgbImage, offset: u32, segments: &[(f32, f32, f32, f32)]) {
+    for &(x0, y0, x1, y1) in segments {
+        ink_segment(
+            image,
+            (2. + offset as f32 + x0 * 14., 5. + y0 * 14.),
+            (2. + offset as f32 + x1 * 14., 5. + y1 * 14.),
+            Rgb([0; 3]),
+        );
+    }
+}
+
+#[test]
+fn modifier_prefix_keeps_an_arrow_or_return_key() {
+    let right = [
+        (0.04, 0.5, 0.93, 0.5),
+        (0.59, 0.12, 0.93, 0.5),
+        (0.59, 0.88, 0.93, 0.5),
+    ];
+    let ret = [
+        (0.88, 0.12, 0.88, 0.66),
+        (0.88, 0.66, 0.10, 0.66),
+        (0.10, 0.66, 0.37, 0.42),
+        (0.10, 0.66, 0.37, 0.90),
+    ];
+    for (expected, segments) in [('→', right.as_slice()), ('↵', ret.as_slice())] {
+        let mut image = RgbImage::from_pixel(58, 24, Rgb([255; 3]));
+        paint_pattern(&mut image, 1, 6, &COMMAND, Rgb([0; 3]));
+        draw_icon(&mut image, 20, segments);
+        let (marks, key) = geometry::keycap(&image, &mut 500_000)
+            .unwrap_or_else(|| panic!("{expected} was not recognized"));
+        assert_eq!(
+            marks.iter().map(|mark| mark.symbol).collect::<String>(),
+            format!("⌘{expected}")
+        );
+        assert!(key.is_none(), "{expected}");
+    }
+}
+
+#[test]
+fn forward_delete_is_distinct_from_backspace() {
+    for (expected, segments) in [
+        (
+            '⌫',
+            vec![
+                (0.08, 0.5, 0.30, 0.08),
+                (0.30, 0.08, 0.92, 0.08),
+                (0.92, 0.08, 0.92, 0.5),
+                (0.08, 0.5, 0.30, 0.92),
+                (0.30, 0.92, 0.92, 0.92),
+                (0.92, 0.92, 0.92, 0.5),
+                (0.47, 0.3, 0.62, 0.5),
+                (0.62, 0.5, 0.77, 0.3),
+                (0.47, 0.7, 0.62, 0.5),
+                (0.62, 0.5, 0.77, 0.7),
+            ],
+        ),
+        (
+            '⌦',
+            vec![
+                (0.92, 0.5, 0.70, 0.08),
+                (0.70, 0.08, 0.08, 0.08),
+                (0.08, 0.08, 0.08, 0.5),
+                (0.92, 0.5, 0.70, 0.92),
+                (0.70, 0.92, 0.08, 0.92),
+                (0.08, 0.92, 0.08, 0.5),
+                (0.53, 0.3, 0.38, 0.5),
+                (0.38, 0.5, 0.23, 0.3),
+                (0.53, 0.7, 0.38, 0.5),
+                (0.38, 0.5, 0.23, 0.7),
+            ],
+        ),
+    ] {
+        let image = icon_sized(&segments, 24, 18, 28);
+        let (marks, key) = geometry::keycap(&image, &mut 500_000)
+            .unwrap_or_else(|| panic!("{expected} was not recognized"));
+        assert_eq!(
+            marks.iter().map(|mark| mark.symbol).collect::<String>(),
+            expected.to_string()
+        );
+        assert!(key.is_none(), "{expected}");
+    }
+}
+
+fn paint_pattern(image: &mut RgbImage, x: u32, y: u32, pattern: &[&str], ink: Rgb<u8>) {
+    for (row, line) in pattern.iter().enumerate() {
+        for (column, cell) in line.char_indices() {
+            if cell == '#' {
+                image.put_pixel(x + column as u32, y + row as u32, ink);
+            }
+        }
+    }
+}
+
+fn command_line(count: u32) -> RgbImage {
+    let key_x = 1 + count * 12;
+    let mut image = RgbImage::from_pixel(key_x + 8, 24, Rgb([0; 3]));
+    for index in 0..count {
+        paint_pattern(&mut image, 1 + index * 12, 6, &COMMAND, Rgb([255; 3]));
+    }
+    for y in 6..=16 {
+        for x in key_x..key_x + 6 {
+            if y == 6 || y == 16 || x == key_x {
+                image.put_pixel(x, y, Rgb([255; 3]));
+            }
+        }
+    }
+    image
+}
+
+#[test]
+fn keycaps_keep_two_to_four_tight_modifiers_before_the_key() {
+    for count in 2..=4 {
+        let image = command_line(count);
+        let (marks, key) = geometry::keycap(&image, &mut 500_000).unwrap();
+        assert_eq!(
+            marks.iter().map(|mark| mark.symbol).collect::<String>(),
+            "⌘".repeat(count as usize)
+        );
+        let key = key.unwrap();
+        assert_eq!(
+            (key.x, key.y, key.w, key.h),
+            (1 + count as usize * 12, 6, 6, 11)
+        );
+    }
+}
+
+fn paint_shift(image: &mut RgbImage, left: u32, top: u32, size: u32, ink: Rgb<u8>) {
+    let point = |x: f32, y: f32| (left as f32 + x * size as f32, top as f32 + y * size as f32);
+    for (x0, y0, x1, y1) in [
+        (0.087, 0.39, 0.5, 0.087),
+        (0.913, 0.39, 0.5, 0.087),
+        (0.087, 0.39, 0.3, 0.39),
+        (0.913, 0.39, 0.7, 0.39),
+        (0.3, 0.39, 0.3, 0.913),
+        (0.7, 0.39, 0.7, 0.913),
+        (0.3, 0.913, 0.5, 0.913),
+        (0.7, 0.913, 0.5, 0.913),
+    ] {
+        ink_segment(image, point(x0, y0), point(x1, y1), ink);
+    }
+}
+
+fn outline_key(image: &mut RgbImage, left: u32, width: u32, ink: Rgb<u8>) {
+    for y in 6..=16 {
+        for x in left..left + width {
+            if y == 6 || y == 16 || x == left {
+                image.put_pixel(x, y, ink);
+            }
+        }
+    }
+}
+
+#[test]
+fn shift_like_letters_inside_word_keys_stay_in_the_key() {
+    let mut shift = RgbImage::from_pixel(30, 24, Rgb([0; 3]));
+    paint_shift(&mut shift, 3, 6, 12, Rgb([255; 3]));
+    outline_key(&mut shift, 20, 6, Rgb([255; 3]));
+    let (marks, key) = geometry::keycap(&shift, &mut 500_000).unwrap();
+    assert_eq!(
+        marks.iter().map(|mark| mark.symbol).collect::<String>(),
+        "⇧"
+    );
+    assert!(key.is_some());
+
+    let mut line = RgbImage::from_pixel(46, 24, Rgb([0; 3]));
+    paint_pattern(&mut line, 1, 6, &COMMAND, Rgb([255; 3]));
+    outline_key(&mut line, 14, 6, Rgb([255; 3]));
+    paint_shift(&mut line, 24, 6, 12, Rgb([255; 3]));
+    outline_key(&mut line, 38, 6, Rgb([255; 3]));
+    let (marks, key) = geometry::keycap(&line, &mut 500_000).unwrap();
+    assert_eq!(
+        marks.iter().map(|mark| mark.symbol).collect::<String>(),
+        "⌘"
+    );
+    let key = key.unwrap();
+    assert_eq!((key.x, key.y, key.w, key.h), (14, 6, 30, 12));
+}
